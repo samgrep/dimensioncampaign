@@ -1,0 +1,1727 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DIMENSION TRAVELER VR // Fantasy Turn-Based RPG (A-Frame 1.8.0)</title>
+  <script src="https://aframe.io/releases/1.8.0/aframe.min.js"></script>
+  <script>window.AFRAME || document.write('<script src="https://cdn.jsdelivr.net/npm/aframe@1.8.0/dist/aframe.min.js"><\/script>');</script>
+  <script>
+    /* Komponen pemutar animasi GLTF (Idle otomatis + Trigger animasi serangan & ability) */
+    AFRAME.registerComponent('glb-anim', {
+      schema: {
+        attackClip: { type: 'string', default: '' },
+        abilityClip: { type: 'string', default: '' },
+        idleClip: { type: 'string', default: '' },
+        attackSpeed: { type: 'number', default: 1.8 }
+      },
+      init() {
+        this.mixer = null;
+        this.clips = [];
+        this.actions = {};
+        this.idleAction = null;
+        this.activeAction = null;
+
+        this.el.addEventListener('model-loaded', (e) => {
+          const model = e.detail.model;
+          const anims = model.animations || [];
+          if (!anims.length) return;
+
+          this.mixer = new THREE.AnimationMixer(model);
+          this.clips = anims;
+
+          const findClip = (name, fallbackRegex, exclude = []) =>
+            (name && anims.find(c => c.name === name))
+            || (fallbackRegex && anims.find(c => !exclude.includes(c) && fallbackRegex.test(c.name)))
+            || null;
+
+          const atkClip = findClip(this.data.attackClip, /attack1|punch|attack/i);
+          const abilClip = findClip(this.data.abilityClip, /attack3|hitfront|laser|stomp|slam|skill/i, [atkClip]);
+          const idlClip = findClip(this.data.idleClip, /idle|stand|breath|wait/i, [atkClip, abilClip])
+            || anims.find(c => c !== atkClip && c !== abilClip);
+
+          if (idlClip) {
+            this.idleAction = this.mixer.clipAction(idlClip);
+            this.idleAction.play();
+          }
+
+          const prepOnce = (key, clip, speed = 1) => {
+            if (!clip) return;
+            const act = this.mixer.clipAction(clip);
+            act.setLoop(THREE.LoopOnce, 1);
+            act.clampWhenFinished = true;
+            act.setEffectiveTimeScale(speed);
+            this.actions[key] = act;
+          };
+
+          prepOnce('attack', atkClip, this.data.attackSpeed);
+          prepOnce('ability', abilClip, 1);
+
+          this.mixer.addEventListener('finished', (ev) => {
+            if (ev.action === this.activeAction && this.idleAction) {
+              this.activeAction.fadeOut(0.2);
+              this.idleAction.reset().fadeIn(0.2).play();
+              this.activeAction = null;
+            }
+          });
+        });
+      },
+      playAction(key) {
+        const act = this.actions[key];
+        if (!this.mixer || !act) return false;
+        if (this.idleAction) this.idleAction.fadeOut(0.12);
+        if (this.activeAction && this.activeAction !== act) this.activeAction.stop();
+        this.activeAction = act;
+        act.reset();
+        if (key === 'attack') act.setEffectiveTimeScale(this.data.attackSpeed);
+        act.fadeIn(0.12).play();
+        return true;
+      },
+      playAttack() {
+        return this.playAction('attack');
+      },
+      playAbility() {
+        return this.playAction('ability');
+      },
+      tick(t, dt) {
+        if (this.mixer && dt) this.mixer.update(dt / 1000);
+      }
+    });
+  </script>
+  <style>
+    body { margin: 0; overflow: hidden; background: #0a0614; font-family: 'Segoe UI', Tahoma, Verdana, sans-serif; }
+    #desktop-hint {
+      position: fixed; bottom: 14px; left: 14px; background: rgba(12, 8, 24, 0.9); border: 1px solid #b794f6;
+      color: #e9e1ff; padding: 8px 14px; border-radius: 8px; font-size: 13px; z-index: 999; pointer-events: none;
+      box-shadow: 0 0 12px rgba(183, 148, 246, 0.3);
+    }
+    #desktop-hint span { color: #d6bcff; font-weight: bold; }
+  </style>
+</head>
+<body>
+  <div id="desktop-hint">
+    <span>MODE DESKTOP / VR:</span> Klik tombol di panel 3D atau pakai VR Laser. Keyboard: <span>1</span> Serang &middot; <span>2</span> Skill &middot; <span>3</span> Potion &middot; <span>4</span> Bertahan &middot; <span>Enter</span> Lanjut &middot; <span>M</span> Mute
+  </div>
+
+  <a-scene id="vr-scene" background="color: #0a0614" fog="type: exponential; color: #0a0614; density: 0.03" renderer="antialias: true">
+    <a-assets>
+      <canvas id="cvs-main" width="1024" height="768"></canvas>
+      <canvas id="cvs-left" width="640" height="890"></canvas>
+      <canvas id="cvs-right" width="640" height="890"></canvas>
+      <canvas id="cvs-enemy" width="1024" height="320"></canvas>
+      <canvas id="cvs-combat" width="1600" height="520"></canvas>
+      <!-- Preload 3D Model Goblin, Golem, Robot, Demon & Angel dari folder Models -->
+      <a-asset-item id="model-goblin" src="Models/goblin.glb"></a-asset-item>
+      <a-asset-item id="model-golem" src="Models/golem.glb"></a-asset-item>
+      <a-asset-item id="model-robot" src="Models/robot.glb"></a-asset-item>
+      <a-asset-item id="model-demon" src="Models/demon.glb"></a-asset-item>
+      <a-asset-item id="model-angel" src="Models/angel.glb"></a-asset-item>
+    </a-assets>
+
+    <a-entity id="amb-light" light="type: ambient; color: #6a5a9a; intensity: 1.0"></a-entity>
+    <a-entity id="stage-light" light="type: point; color: #b794f6; intensity: 2.2; distance: 30" position="0 6 -5"></a-entity>
+    <a-entity light="type: directional; color: #ffffff; intensity: 0.6" position="-4 10 6"></a-entity>
+
+    <a-entity id="environment">
+      <a-plane id="floor" rotation="-90 0 0" width="60" height="60" color="#120a20" material="roughness: 1; metalness: 0"></a-plane>
+      <!-- Platform & cincin arena pertarungan berlapis -->
+      <a-cylinder id="arena-dais" position="0 0.01 -6.5" radius="2.45" height="0.02" color="#1a1230" material="roughness: 0.7; metalness: 0.3"></a-cylinder>
+      <a-ring id="arena-ring" position="0 0.025 -6.5" rotation="-90 0 0" radius-inner="2.15" radius-outer="2.32" color="#b794f6" material="emissive: #b794f6; emissiveIntensity: 0.95"></a-ring>
+      <a-ring id="arena-ring-inner" position="0 0.026 -6.5" rotation="-90 0 0" radius-inner="1.45" radius-outer="1.52" color="#b794f6" material="emissive: #b794f6; emissiveIntensity: 0.5; opacity: 0.65; transparent: true"></a-ring>
+      <a-ring id="player-ring" position="0 0.02 -0.2" rotation="-90 0 0" radius-inner="1.15" radius-outer="1.24" color="#b794f6" material="emissive: #b794f6; emissiveIntensity: 0.55; opacity: 0.6; transparent: true"></a-ring>
+      <a-entity id="decor"></a-entity>
+    </a-entity>
+
+    <a-entity id="enemy-anchor" position="0 1.6 -6.5" visible="false">
+      <a-entity id="enemy-model"></a-entity>
+      <a-entity id="enemy-hud" position="0 2.35 0">
+        <a-plane id="mesh-enemy" width="3.5" height="1.1" material="shader: flat; src: #cvs-enemy"></a-plane>
+      </a-entity>
+    </a-entity>
+
+    <a-entity id="fx-layer"></a-entity>
+
+    <a-entity id="player-rig" position="0 0 0">
+      <a-camera id="player-camera" position="0 1.6 0" look-controls="pointerLockEnabled: false">
+        <a-entity id="vr-cursor" cursor="fuse: false; rayOrigin: mouse" raycaster="objects: .clickable; far: 30" position="0 0 -1"
+                  geometry="primitive: ring; radiusInner: 0.012; radiusOuter: 0.02" material="color: #ffd86b; shader: flat; opacity: 0.9"></a-entity>
+        <a-plane id="screen-flash" position="0 0 -0.4" width="2" height="2" color="#ff0033" opacity="0" material="shader: flat; transparent: true"></a-plane>
+        <a-entity id="weapon-hand" position="0.42 -0.30 -0.6" rotation="2 -4 0" scale="0.8 0.8 0.8">
+          <a-entity id="weapon-mesh"></a-entity>
+        </a-entity>
+      </a-camera>
+      <a-entity laser-controls="hand: right" raycaster="objects: .clickable; far: 30" line="color: #ffd86b; opacity: 0.8"></a-entity>
+      <a-entity laser-controls="hand: left" raycaster="objects: .clickable; far: 30" line="color: #ffd86b; opacity: 0.8"></a-entity>
+    </a-entity>
+
+    <!-- HUD COMBAT: bar skill di bawah pemain -->
+    <a-entity id="combat-hud" position="-0.05 0.92 -1.5" rotation="-30 0 0" scale="0.78 0.78 0.78" visible="false">
+      <a-plane id="mesh-combat" width="2" height="0.65" material="shader: flat; src: #cvs-combat"></a-plane>
+    </a-entity>
+
+    <!-- PANEL UTAMA: story, intro dimensi, pilihan, hasil, game over, ending -->
+    <a-entity id="main-panel" position="0 1.55 -2.0" rotation="-4 0 0" visible="true">
+      <a-plane id="mesh-main" width="2.1" height="1.575" material="shader: flat; src: #cvs-main"></a-plane>
+    </a-entity>
+
+    <!-- PANEL KIRI: status & poin stat -->
+    <a-entity id="left-panel" position="-1.95 1.5 -1.9" rotation="0 24 0" visible="false">
+      <a-plane id="mesh-left" width="1.15" height="1.6" material="shader: flat; src: #cvs-left"></a-plane>
+    </a-entity>
+
+    <!-- PANEL KANAN: storage (inventory senjata) -->
+    <a-entity id="right-panel" position="1.95 1.5 -1.9" rotation="0 -24 0" visible="false">
+      <a-plane id="mesh-right" width="1.15" height="1.6" material="shader: flat; src: #cvs-right"></a-plane>
+    </a-entity>
+  </a-scene>
+
+  <script>
+    /* ===================== AUDIO ===================== */
+    const MUSIC_MAIN = "Music/MainTheme.mp3";
+    const MUSIC_END = "Music/AnEnd.mp3";
+
+    const sfx = {
+      ctx: null, muted: false, bgm: null, currentTrack: "",
+      init() {
+        if (!this.ctx) this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+        if (this.ctx.state === "suspended") this.ctx.resume();
+      },
+      playTone(freq, type, dur, vol = 0.14, slideTo = null) {
+        if (this.muted) return;
+        try {
+          this.init();
+          const c = this.ctx, o = c.createOscillator(), g = c.createGain();
+          o.type = type; o.frequency.setValueAtTime(freq, c.currentTime);
+          if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, c.currentTime + dur);
+          g.gain.setValueAtTime(vol, c.currentTime);
+          g.gain.exponentialRampToValueAtTime(0.001, c.currentTime + dur);
+          o.connect(g); g.connect(c.destination); o.start(); o.stop(c.currentTime + dur);
+        } catch (e) {}
+      },
+      playMusic(src, loop = true) {
+        if (!src) {
+          this.stopMusic();
+          return;
+        }
+        if (this.currentTrack === src && this.bgm) {
+          this.bgm.loop = loop;
+          this.bgm.muted = this.muted;
+          if (this.bgm.paused) this.bgm.play().catch(() => {});
+          return;
+        }
+        this.stopMusic();
+        try {
+          const audio = new Audio(src);
+          audio.loop = loop;
+          audio.volume = 0.45;
+          audio.muted = this.muted;
+          audio.play().catch(() => {});
+          this.bgm = audio;
+          this.currentTrack = src;
+        } catch (e) {}
+      },
+      stopMusic() {
+        if (this.bgm) {
+          try {
+            this.bgm.pause();
+            this.bgm.currentTime = 0;
+          } catch (e) {}
+          this.bgm = null;
+        }
+        this.currentTrack = "";
+      },
+      resumeMusic() {
+        if (this.bgm && this.bgm.paused && !this.muted) {
+          this.bgm.play().catch(() => {});
+        } else if (!this.bgm && this.currentTrack) {
+          this.playMusic(this.currentTrack);
+        }
+      },
+      toggleMute() {
+        this.muted = !this.muted;
+        if (this.bgm) {
+          this.bgm.muted = this.muted;
+          if (!this.muted && this.bgm.paused) this.bgm.play().catch(() => {});
+        }
+      },
+      slash() { this.playTone(1500, 'sawtooth', 0.14, 0.12, 260); },
+      arrow() { this.playTone(500, 'triangle', 0.22, 0.12, 2000); },
+      heal() { this.playTone(440, 'sine', 0.35, 0.15, 880); },
+      hit() { this.playTone(140, 'sawtooth', 0.25, 0.2, 45); },
+      stomp() { this.playTone(95, 'sawtooth', 0.55, 0.28, 26); setTimeout(() => this.playTone(65, 'sine', 0.45, 0.24, 22), 90); },
+      laser() { this.playTone(1250, 'sawtooth', 0.45, 0.22, 180); setTimeout(() => this.playTone(880, 'square', 0.35, 0.16, 110), 60); },
+      divine() { this.playTone(980, 'sine', 0.5, 0.2, 420); setTimeout(() => this.playTone(1480, 'triangle', 0.55, 0.22, 220), 80); },
+      deny() { this.playTone(200, 'square', 0.12, 0.1, 120); },
+      pickup() { this.playTone(660, 'triangle', 0.12, 0.15); setTimeout(() => this.playTone(990, 'triangle', 0.2, 0.15), 100); },
+      portal() { this.playTone(180, 'triangle', 0.9, 0.18, 1600); setTimeout(() => this.playTone(90, 'sine', 0.9, 0.15, 600), 100); }
+    };
+
+    /* ===================== DATA: SENJATA ===================== */
+    const SKILL_COST = 15, INV_MAX = 8;
+    const TIER_COLORS = ["#cbd5e1", "#4ade80", "#38bdf8", "#fb923c", "#fde047"];
+    const RARITY = ["Common", "Uncommon", "Rare", "Epic", "Legendary"];
+    const TIER_DMG = [16, 23, 32, 43, 56];
+    const WEAPON_TYPES = {
+      sword:  { label: "PEDANG", verb: "menebas", mult: 1.0, crit: 0.12, skill: "HEAVY SLASH",    skillMult: 2.3,  hits: 1 },
+      dagger: { label: "DAGGER", verb: "menusuk", mult: 0.85, crit: 0.32, skill: "SHADOW FLURRY",  skillMult: 1.05, hits: 3 },
+      bow:    { label: "BOW",    verb: "memanah", mult: 0.92, crit: 0.22, skill: "PIERCING ARROW", skillMult: 2.5,  hits: 1 }
+    };
+    const WEAPON_NAMES = {
+      sword:  ["Rusted Ironblade", "Runebound Claymore", "Photon Vanguard Edge", "Soulreaver of Cinders", "Seraphic Excalibur"],
+      dagger: ["Chipped Goblin Shiv", "Shadowfang Dirk", "Quantum Whisper", "Hellfire Stiletto", "Dawnbreaker Kris"],
+      bow:    ["Hunter's Shortbow", "Stonewarden Longbow", "Ion Recurve Bow", "Demonbone Warbow", "Celestial Starbow"]
+    };
+    function makeWeapon(type, tier) {
+      const t = WEAPON_TYPES[type];
+      return { type, tier, name: WEAPON_NAMES[type][tier - 1], dmg: Math.round(TIER_DMG[tier - 1] * t.mult), crit: t.crit, color: TIER_COLORS[tier - 1] };
+    }
+
+    /* ===================== DATA: DIMENSI / STAGE ===================== */
+    const R = (a, b) => a + Math.random() * (b - a);
+    const rep = (n, fn) => { let s = ""; for (let i = 0; i < n; i++) s += fn(i); return s; };
+    const WORLD_VOID = { sky: "#0a0614", fog: "#0a0614", fogD: 0.03, floor: "#120a20", accent: "#b794f6", amb: "#6a5a9a", ambI: 1.0, decor: "void" };
+
+    const STORY_OPEN =
+      "Anda adalah seorang DIMENSION TRAVELER, penjelajah langka yang mampu membaca retakan antar-dunia.\n\n" +
+      "Malam itu, Gerbang Antar-Dimensi di Menara Penjaga runtuh. Inti Keseimbangan yang menjaga semesta pecah menjadi lima pecahan, masing-masing jatuh ke satu dimensi dan dijaga oleh makhluk penguasanya.\n\n" +
+      "Hanya Anda yang masih bisa melintasi portal. Anda harus mengejar kelima pecahan itu, mengumpulkan senjata dari tiap dunia, lalu menyatukan kembali Inti sebelum semua dimensi saling melebur.\n\n" +
+      "Portal pertama menyedot Anda ke Hutan Berbisik, tempat pecahan pertama bersembunyi...";
+
+    const STAGES = [
+      { stage: 1, dim: "DIMENSI I // HUTAN BERBISIK", sky: "#0d2416", fog: "#0d2416", fogD: 0.035, floor: "#17331d", accent: "#7cff6b", amb: "#6fae7a", ambI: 1.1, decor: "forest", bgm: "Music/BaldurGoblin.mp3",
+        intro: "Anda terlempar keluar dari portal tepat di jantung Hutan Berbisik. Pecahan Inti berdenyut di balik pepohonan, dijadikan jimat oleh suku goblin penghuni hutan ini.\n\nSeorang Goblin Skirmisher melompat dari semak sambil mengayunkan senjata!",
+        enemy: { name: "GOBLIN SKIRMISHER", maxHp: 420, atk: 10, model: "goblin", dropChance: 0.8, xp: 70 },
+        after: "Goblin itu tumbang. Pecahan Inti pertama berkilau di antara akar pohon raksasa, lalu sebuah portal baru terbuka di udara." },
+      { stage: 2, dim: "DIMENSI II // DUNGEON BATU", sky: "#0b0b10", fog: "#0b0b10", fogD: 0.04, floor: "#22222b", accent: "#ffb347", amb: "#8a7a68", ambI: 0.9, decor: "dungeon", bgm: "Music/Golem.mp3",
+        intro: "Portal menutup dan melempar Anda ke Dungeon Batu yang lembap. Obor-obor menyala sendiri saat langkah Anda bergema di lorong tak berujung.\n\nStone Golem penjaga pecahan bangkit dari reruntuhan, rune di dadanya menyala!",
+        enemy: { name: "STONE GOLEM", maxHp: 820, atk: 15, model: "golem", dropChance: 0.75, xp: 95 },
+        after: "Golem runtuh menjadi tumpukan batu. Pecahan kedua melayang keluar dari dadanya dan menyatu dengan cahaya portal." },
+      { stage: 3, dim: "DIMENSI III // SEKTOR SCI-FI", sky: "#040711", fog: "#040711", fogD: 0.022, floor: "#081020", accent: "#00f0ff", amb: "#47608a", ambI: 1.0, decor: "scifi", bgm: "Music/MechMGR.mp3",
+        intro: "Dimensi ketiga adalah dunia baja dan cahaya neon yang dikuasai mesin. Senjata Anda berdengung aneh di bawah menara besi yang menjulang.\n\nSentinel Robot mengunci target dan mengaktifkan protokol pemusnah!",
+        enemy: { name: "SENTINEL ROBOT", maxHp: 1250, atk: 19, model: "robot", dropChance: 0.7, xp: 130 },
+        after: "Sentinel meledak dalam percikan listrik. Pecahan ketiga terlepas dari reaktornya, dan gerbang dimensi berikutnya berpendar merah." },
+      { stage: 4, dim: "DIMENSI IV // NERAKA MAGMA", sky: "#220606", fog: "#3a0a06", fogD: 0.03, floor: "#2a0d08", accent: "#ff4a1f", amb: "#a8503a", ambI: 1.0, decor: "hell", bgm: "Music/DemonPersona.mp3",
+        intro: "Panas membakar menyambut Anda di Neraka Magma. Langit merah bergemuruh dan tanah retak memuntahkan api.\n\nSeorang Demon pemegang pecahan keempat tertawa sambil membentangkan sayap membaranya!",
+        enemy: { name: "INFERNAL DEMON", maxHp: 1800, atk: 24, model: "demon", dropChance: 0.7, xp: 180 },
+        after: "Demon itu meraung lalu lenyap dalam kobaran api. Empat pecahan kini ada di tangan Anda. Satu portal putih terakhir terbuka." },
+      { stage: 5, dim: "DIMENSI V // SURGA CAHAYA", sky: "#b9d4ff", fog: "#d9e8ff", fogD: 0.018, floor: "#f3efe2", accent: "#ffd86b", amb: "#fff3d6", ambI: 1.4, decor: "heaven", bgm: "Music/AngelND.mp3",
+        intro: "Cahaya putih menyilaukan: Surga yang membeku dalam hening. Pecahan terakhir dijaga oleh Seraphim Angel, malaikat agung penjaga gerbang cahaya.\n\nSang Angel membentangkan sayap sucinya. Pertarungan terakhir dimulai!",
+        enemy: { name: "SERAPHIM ANGEL", maxHp: 2600, atk: 29, model: "angel", dropChance: 0, xp: 0 },
+        after: "" }
+    ];
+
+    const ENDING_TEXT =
+      "Sang Angel memudar menjadi ribuan cahaya keemasan. Pecahan kelima melayang ke tangan Anda dan menyatu dengan keempat lainnya.\n\n" +
+      "Inti Keseimbangan utuh kembali. Kelima dimensi berhenti saling melebur, dan Gerbang di Menara Penjaga bersinar tenang.\n\n" +
+      "Sang Dimension Traveler pulang, membawa senjata dari lima dunia dan kisah yang akan dikenang di setiap dimensi.";
+
+    /* ===================== DEKORASI DUNIA ===================== */
+    const DECOR = {
+      void: () => [3.5, 5, 6.5].map((r, i) => `<a-torus position="0 4.5 -14" radius="${r}" radius-tubular="0.1" color="#b794f6" material="shader: flat" animation="property: rotation; to: ${i % 2 ? '0 0 360' : '360 0 0'}; dur: ${14000 + i * 6000}; loop: true; easing: linear"></a-torus>`).join("")
+        + rep(14, () => `<a-sphere radius="0.08" position="${R(-8, 8)} ${R(0.5, 5)} ${R(-14, -2)}" material="shader: flat; color: #d6bcff" animation="property: position; to: ${R(-8, 8)} ${R(1, 6)} ${R(-14, -2)}; dur: ${R(3000, 6000)}; dir: alternate; loop: true; easing: easeInOutSine"></a-sphere>`),
+      forest: () => rep(18, i => { const s = i % 2 ? 1 : -1, x = s * R(4.2, 14), z = R(-20, -2), h = R(3.2, 6.2);
+          return `<a-entity position="${x} 0 ${z}"><a-cylinder radius="0.26" height="${h}" position="0 ${h / 2} 0" color="#4a2f1b"></a-cylinder><a-cone radius-bottom="1.65" radius-top="0" height="3.2" position="0 ${h + 0.6} 0" color="#1f6b32"></a-cone><a-cone radius-bottom="1.2" radius-top="0" height="2.4" position="0 ${h + 2} 0" color="#2a8a40"></a-cone></a-entity>`; })
+        + rep(8, i => { const a = (i / 8) * Math.PI * 2; return `<a-box position="${(Math.cos(a) * 2.85).toFixed(2)} 0.25 ${(-6.5 + Math.sin(a) * 2.85).toFixed(2)}" width="0.45" height="0.5" depth="0.45" rotation="0 ${i * 45} 0" color="#2d4a36"></a-box><a-sphere position="${(Math.cos(a) * 2.85).toFixed(2)} 0.56 ${(-6.5 + Math.sin(a) * 2.85).toFixed(2)}" radius="0.09" material="shader: flat; color: #7cff6b"></a-sphere>`; })
+        + rep(14, () => `<a-sphere radius="0.07" position="${R(-8, 8)} ${R(0.6, 3)} ${R(-12, -1.5)}" material="shader: flat; color: #d9ff7a" animation="property: position; to: ${R(-8, 8)} ${R(0.6, 3.5)} ${R(-12, -1.5)}; dur: ${R(2500, 5000)}; dir: alternate; loop: true; easing: easeInOutSine"></a-sphere>`),
+      dungeon: () => rep(8, i => { const s = i % 2 ? 1 : -1, x = s * R(4.5, 8), z = -2 - Math.floor(i / 2) * 4.5;
+          return `<a-cylinder position="${x} 3.5 ${z}" radius="0.6" height="7" color="#3b3b48"></a-cylinder><a-box position="${x} 0.35 ${z}" width="1.5" height="0.7" depth="1.5" color="#2b2b36"></a-box><a-cylinder position="${x * 0.88} 1.5 ${z}" radius="0.05" height="1.2" color="#4a2f1b"></a-cylinder><a-sphere position="${x * 0.88} 2.25 ${z}" radius="0.2" material="shader: flat; color: #ffae42" animation="property: scale; to: 1.3 1.5 1.3; dir: alternate; dur: ${R(300, 600)}; loop: true"></a-sphere>`; })
+        + `<a-box position="0 4.5 -24" width="40" height="12" depth="0.6" color="#17171f"></a-box><a-box position="0 9.2 -10" width="40" height="0.6" depth="40" color="#101017"></a-box><a-entity light="type: point; color: #ff9a3c; intensity: 1.2; distance: 16" position="0 3 -4"></a-entity>`
+        + rep(6, () => `<a-box position="${R(-9, 9)} 0.3 ${R(-18, -3)}" width="${R(0.5, 1.2)}" height="0.6" depth="${R(0.5, 1.2)}" color="#2a2a33"></a-box>`),
+      scifi: () => [-2.5, 2.5].map(x => `<a-box position="${x} 0.01 -6" width="0.08" height="0.02" depth="24" material="shader: flat; color: #00f0ff"></a-box>`).join("")
+        + rep(8, i => { const s = i % 2 ? 1 : -1, x = s * (6 + (i >> 1) * 1.2), z = -4 - (i >> 1) * 3.5;
+          return `<a-box position="${x} 4 ${z}" width="1.2" height="8" depth="1.2" color="#0c182e" material="emissive: #004466; emissiveIntensity: 0.4"></a-box><a-box position="${x * 0.93} 4 ${z + 0.62}" width="0.08" height="7" depth="0.02" material="shader: flat; color: #00f0ff"></a-box>`; })
+        + `<a-torus position="0 4.5 -16" radius="5.5" radius-tubular="0.14" material="shader: flat; color: #00f0ff" animation="property: rotation; to: 0 0 360; dur: 25000; loop: true; easing: linear"></a-torus>`
+        + `<a-torus position="0 4.5 -16" radius="4.3" radius-tubular="0.07" material="shader: flat; color: #38bdf8" animation="property: rotation; to: 0 0 -360; dur: 18000; loop: true; easing: linear"></a-torus>`
+        + rep(5, () => `<a-box position="${R(-9, 9)} ${R(2, 6)} ${R(-14, -4)}" width="0.5" height="0.5" depth="0.5" material="emissive: #00f0ff; emissiveIntensity: 0.5; color: #0c182e" animation="property: rotation; to: 360 360 0; dur: ${R(6000, 12000)}; loop: true; easing: linear"></a-box>`),
+      hell: () => rep(14, i => { const s = i % 2 ? 1 : -1, x = s * R(4, 13), z = R(-20, -3), h = R(1.5, 4);
+          return `<a-cone position="${x} ${h / 2} ${z}" radius-bottom="${R(0.3, 0.8)}" radius-top="0" height="${h}" color="#3a0d0b" material="emissive: #ff3b14; emissiveIntensity: 0.18"></a-cone>`; })
+        + [-6, 6].map(x => `<a-plane rotation="-90 0 0" position="${x} 0.03 -9" width="2.6" height="26" material="shader: flat; color: #ff5a1a"></a-plane>`).join("")
+        + rep(16, () => { const x = R(-9, 9), z = R(-16, -2); return `<a-sphere radius="0.05" position="${x} 0.2 ${z}" material="shader: flat; color: #ffb347" animation="property: position; to: ${x + R(-1, 1)} 7 ${z}; dur: ${R(2500, 5000)}; loop: true; easing: linear"></a-sphere>`; })
+        + `<a-cone position="0 6 -26" radius-bottom="9" radius-top="0" height="12" color="#2a0907" material="emissive: #ff2a00; emissiveIntensity: 0.15"></a-cone>`,
+      heaven: () => {
+        const goldMat = "color: #ffd86b; metalness: 0.85; roughness: 0.2; emissive: #ffb300; emissiveIntensity: 0.35";
+        const marbleMat = "color: #fffdf7; roughness: 0.35; metalness: 0.1";
+        // Karpet / jalur cahaya emas dari posisi pemain menuju altar boss
+        const walkway = `
+          <a-plane rotation="-90 0 0" position="0 0.015 -3.4" width="2.1" height="6.8" color="#fff8e1" material="roughness: 0.3"></a-plane>
+          <a-box position="-1.12 0.03 -3.4" width="0.12" height="0.04" depth="6.8" material="${goldMat}"></a-box>
+          <a-box position="1.12 0.03 -3.4" width="0.12" height="0.04" depth="6.8" material="${goldMat}"></a-box>
+          <a-cylinder position="0 0.04 -6.5" radius="2.9" height="0.06" material="${marbleMat}"></a-cylinder>
+          <a-ring position="0 0.075 -6.5" rotation="-90 0 0" radius-inner="2.65" radius-outer="2.88" material="shader: flat; color: #ffd86b"></a-ring>
+          <a-ring position="0 0.076 -6.5" rotation="-90 0 0" radius-inner="3.35" radius-outer="3.48" material="shader: flat; color: #ffe89e"></a-ring>
+        `;
+        // Barisan 10 pilar marmer megah bertingkat dengan balok penghubung & obor cahaya suci
+        const pillars = rep(10, i => {
+          const s = i % 2 ? 1 : -1;
+          const row = Math.floor(i / 2);
+          const x = s * (4.6 + row * 0.45);
+          const z = -1.8 - row * 4.2;
+          return `
+            <a-entity position="${x} 0 ${z}">
+              <a-box position="0 0.22 0" width="1.55" height="0.44" depth="1.55" material="${marbleMat}"></a-box>
+              <a-box position="0 0.5 0" width="1.25" height="0.16" depth="1.25" material="${goldMat}"></a-box>
+              <a-cylinder position="0 4.0 0" radius="0.46" height="6.8" material="${marbleMat}"></a-cylinder>
+              <a-torus position="0 1.4 0" radius="0.49" radius-tubular="0.035" rotation="90 0 0" material="${goldMat}"></a-torus>
+              <a-torus position="0 6.6 0" radius="0.49" radius-tubular="0.035" rotation="90 0 0" material="${goldMat}"></a-torus>
+              <a-box position="0 7.52 0" width="1.45" height="0.28" depth="1.45" material="${goldMat}"></a-box>
+              <a-octahedron position="${(-s * 1.15).toFixed(2)} 1.65 0" radius="0.22" material="shader: flat; color: #ffd86b" animation="property: rotation; to: 0 360 0; dur: 6000; loop: true; easing: linear"></a-octahedron>
+              <a-cylinder position="${(-s * 1.15).toFixed(2)} 0.7 0" radius="0.14" height="1.4" material="${marbleMat}"></a-cylinder>
+            </a-entity>`;
+        });
+        // Balok lengkung emas di atas barisan pilar kiri & kanan
+        const colonnadeBeams = [-1, 1].map(s => `
+          <a-box position="${s * 5.5} 7.82 -10.2" width="1.5" height="0.35" depth="18.5" rotation="0 ${-s * 6} 0" material="${marbleMat}"></a-box>
+          <a-box position="${s * 5.5} 8.05 -10.2" width="1.65" height="0.14" depth="18.7" rotation="0 ${-s * 6} 0" material="${goldMat}"></a-box>
+        `).join("");
+        // Astrolab surgawi berlapis + pancaran cahaya dari langit di belakang boss
+        const sanctuaryBackdrop = `
+          <a-entity position="0 7.5 -21">
+            <a-torus radius="6.6" radius-tubular="0.13" material="shader: flat; color: #ffd86b" animation="property: rotation; to: 0 0 360; dur: 38000; loop: true; easing: linear"></a-torus>
+            <a-torus radius="5.2" radius-tubular="0.09" material="shader: flat; color: #fff3b0" animation="property: rotation; to: 0 0 -360; dur: 26000; loop: true; easing: linear"></a-torus>
+            <a-torus radius="3.8" radius-tubular="0.06" material="shader: flat; color: #ffd86b" animation="property: rotation; to: 360 0 0; dur: 22000; loop: true; easing: linear"></a-torus>
+            <a-sphere radius="1.1" material="shader: flat; color: #ffffff; opacity: 0.75; transparent: true"></a-sphere>
+          </a-entity>
+          ${[-5.2, -2.6, 2.6, 5.2].map((rx, idx) => `
+            <a-plane position="${rx} 9.5 -19" rotation="0 0 ${rx * -2.2}" width="0.85" height="22" material="shader: flat; color: #fff7cc; opacity: ${idx % 2 ? 0.22 : 0.14}; transparent: true"></a-plane>
+          `).join("")}
+        `;
+        // Partikel cahaya emas melayang di sisi kiri & kanan arena (tidak menghalangi boss)
+        const goldenMotes = rep(20, i => {
+          const s = i % 2 ? 1 : -1;
+          const x = (s * R(3.6, 9.5)).toFixed(2);
+          const z = R(-16, -2).toFixed(2);
+          return `<a-sphere radius="0.06" position="${x} 0.4 ${z}" material="shader: flat; color: #ffd86b" animation="property: position; to: ${x} ${R(4.5, 8.5).toFixed(2)} ${z}; dur: ${R(3500, 6500).toFixed(0)}; loop: true; easing: easeInOutSine"></a-sphere>`;
+        });
+        // Gugusan awan lembut di sisi kiri/kanan luar pilar, tepi bawah arena, dan langit tinggi (aman dari pandangan boss)
+        const makeCloud = (cx, cy, cz, sc, dur) => `
+          <a-entity position="${cx} ${cy} ${cz}" scale="${sc} ${sc * 0.65} ${sc * 0.85}"
+                    animation="property: position; to: ${(cx + (cx >= 0 ? 1.2 : -1.2)).toFixed(2)} ${cy} ${cz}; dur: ${dur}; dir: alternate; loop: true; easing: easeInOutSine">
+            <a-sphere radius="1.35" position="0 0 0" material="shader: flat; color: #ffffff; opacity: 0.88; transparent: true"></a-sphere>
+            <a-sphere radius="1.05" position="-1.15 -0.15 0.2" material="shader: flat; color: #f8fafc; opacity: 0.85; transparent: true"></a-sphere>
+            <a-sphere radius="1.1" position="1.15 -0.1 -0.15" material="shader: flat; color: #fffdf5; opacity: 0.85; transparent: true"></a-sphere>
+            <a-sphere radius="0.85" position="0.35 0.45 0.25" material="shader: flat; color: #ffffff; opacity: 0.9; transparent: true"></a-sphere>
+          </a-entity>`;
+        const clouds = [
+          // Awan rendah di luar barisan pilar (efek kuil di atas awan)
+          makeCloud(-9.5, 0.9, -4.5, 1.5, 9000),
+          makeCloud(9.5, 1.1, -5.0, 1.6, 9500),
+          makeCloud(-11.5, 1.4, -12.0, 1.9, 11000),
+          makeCloud(11.5, 1.2, -12.5, 1.8, 10500),
+          makeCloud(-8.8, 0.7, -18.5, 2.0, 12000),
+          makeCloud(8.8, 0.8, -18.5, 2.0, 11500),
+          // Awan melayang di samping atas luar pilar
+          makeCloud(-12.0, 6.2, -8.0, 1.7, 10000),
+          makeCloud(12.0, 6.5, -8.5, 1.7, 10200),
+          makeCloud(-14.0, 8.5, -16.0, 2.2, 13000),
+          makeCloud(14.0, 8.2, -16.5, 2.2, 12500),
+          // Awan tinggi di langit (jauh di atas posisi boss & HUD)
+          makeCloud(-6.5, 12.2, -17.0, 1.8, 14000),
+          makeCloud(6.5, 12.5, -17.5, 1.8, 13500)
+        ].join("");
+        return walkway + pillars + colonnadeBeams + sanctuaryBackdrop + goldenMotes + clouds;
+      }
+    };
+
+    /* ===================== MODEL MUSUH ===================== */
+    const eyes = (y, z, dx, r, c) => [-dx, dx].map(x => `<a-sphere radius="${r}" position="${x} ${y} ${z}" material="shader: flat; color: ${c}"></a-sphere>`).join("");
+    const MODELS = {
+      goblin: () => ({
+        hudY: 1.8,
+        html: `
+          <a-entity id="goblin-gltf" gltf-model="#model-goblin" position="0 -1.6 0" rotation="0 0 0" scale="1 1 1"
+                    glb-anim="attackClip: SmHuma_Goblin_AttackForehand_Damage_1H; attackSpeed: 1.8"></a-entity>
+          <a-entity id="goblin-fallback" visible="false" scale="1.4 1.4 1.4" position="0 0.64 0">
+            <a-entity animation="property: position; to: 0 0.07 0; dir: alternate; dur: 650; loop: true; easing: easeInOutSine">
+              <a-cylinder radius="0.1" height="0.5" position="-0.18 -1.35 0" color="#3f6b22"></a-cylinder><a-cylinder radius="0.1" height="0.5" position="0.18 -1.35 0" color="#3f6b22"></a-cylinder>
+              <a-cylinder radius="0.34" height="0.75" position="0 -0.72 0" color="#5a8f2e"></a-cylinder><a-box width="0.7" height="0.2" depth="0.4" position="0 -1.02 0" color="#5b3a1e"></a-box>
+              <a-sphere radius="0.38" scale="1 0.9 1" position="0 -0.05 0" color="#6ba83a"></a-sphere>
+              <a-cone radius-bottom="0.12" radius-top="0" height="0.5" position="-0.5 0.02 0" rotation="0 0 70" color="#6ba83a"></a-cone><a-cone radius-bottom="0.12" radius-top="0" height="0.5" position="0.5 0.02 0" rotation="0 0 -70" color="#6ba83a"></a-cone>
+              ${eyes(0.02, 0.33, 0.15, 0.07, "#ffe14a")}
+              <a-cone radius-bottom="0.07" radius-top="0" height="0.2" position="0 -0.08 0.4" rotation="90 0 0" color="#5a8f2e"></a-cone><a-box width="0.25" height="0.05" depth="0.04" position="0 -0.25 0.35" color="#2a1010"></a-box>
+              <a-cylinder radius="0.08" height="0.7" position="-0.5 -0.7 0" rotation="0 0 -20" color="#6ba83a"></a-cylinder><a-cylinder radius="0.08" height="0.7" position="0.5 -0.7 0" rotation="0 0 20" color="#6ba83a"></a-cylinder>
+              <a-entity position="0.65 -0.5 0.25" rotation="35 0 -15"><a-cylinder radius="0.07" height="1.0" color="#6b4a2b"></a-cylinder><a-sphere radius="0.17" position="0 0.55 0" color="#7a5a35"></a-sphere></a-entity>
+            </a-entity>
+          </a-entity>`
+      }),
+      golem: () => ({
+        hudY: 2.35,
+        html: `
+          <a-entity id="golem-gltf" gltf-model="#model-golem" position="0 -1.6 0" rotation="0 0 0" scale="0.25 0.25 0.25"
+                    glb-anim="idleClip: Idle; attackClip: Attack1; abilityClip: Attack3; attackSpeed: 4.0"></a-entity>
+          <a-entity id="golem-fallback" visible="false" animation="property: position; to: 0 0.06 0; dir: alternate; dur: 1800; loop: true; easing: easeInOutSine">
+            <a-box width="0.5" height="0.9" depth="0.5" position="-0.45 -1.15 0" color="#6b7280"></a-box><a-box width="0.5" height="0.9" depth="0.5" position="0.45 -1.15 0" color="#6b7280"></a-box>
+            <a-box width="1.5" height="1.4" depth="0.9" position="0 0 0" color="#7b8494"></a-box><a-box width="0.5" height="0.5" depth="0.05" position="0 0.1 0.46" material="shader: flat; color: #22d3ee"></a-box>
+            <a-box width="0.6" height="0.55" depth="0.55" position="0 1.0 0" color="#8a93a3"></a-box>${eyes(1.02, 0.28, 0.14, 0.06, "#22d3ee")}
+            <a-box width="0.45" height="1.3" depth="0.45" position="-1.05 -0.1 0" color="#6b7280"></a-box><a-box width="0.45" height="1.3" depth="0.45" position="1.05 -0.1 0" color="#6b7280"></a-box>
+            <a-box width="0.65" height="0.6" depth="0.65" position="-1.05 -0.95 0.1" color="#5b6270"></a-box><a-box width="0.65" height="0.6" depth="0.65" position="1.05 -0.95 0.1" color="#5b6270"></a-box>
+            <a-box width="0.8" height="0.3" depth="0.7" position="-0.95 0.7 0" color="#8a93a3"></a-box><a-box width="0.8" height="0.3" depth="0.7" position="0.95 0.7 0" color="#8a93a3"></a-box>
+            <a-box width="0.3" height="0.3" depth="0.3" position="-0.4 0.5 0.46" color="#3f7d3a"></a-box><a-box width="0.25" height="0.25" depth="0.25" position="0.5 -0.4 0.46" color="#3f7d3a"></a-box>
+          </a-entity>`
+      }),
+      robot: () => ({
+        hudY: 2.6,
+        html: `
+          <a-entity id="robot-gltf" gltf-model="#model-robot" position="0 -1.6 0" rotation="0 0 0" scale="0.27 0.27 0.27"
+                    glb-anim="idleClip: a4IdlePose; attackClip: c1PunchRight; abilityClip: b1HitFront3; attackSpeed: 1.8"></a-entity>
+          <a-entity id="robot-fallback" visible="false" scale="1.3 1.3 1.3" position="0 0.48 0">
+            <a-entity animation="property: position; to: 0 0.12 0; dir: alternate; dur: 1200; loop: true; easing: easeInOutSine">
+              <a-cylinder radius="0.14" height="0.9" position="-0.35 -1.15 0" color="#64748b" material="metalness: 0.8; roughness: 0.3"></a-cylinder><a-cylinder radius="0.14" height="0.9" position="0.35 -1.15 0" color="#64748b" material="metalness: 0.8; roughness: 0.3"></a-cylinder>
+              <a-box width="1.1" height="1.2" depth="0.7" position="0 -0.15 0" color="#94a3b8" material="metalness: 0.8; roughness: 0.3"></a-box><a-sphere radius="0.22" position="0 -0.05 0.36" material="shader: flat; color: #ff2a2a"></a-sphere>
+              <a-box width="0.6" height="0.45" depth="0.5" position="0 0.8 0" color="#a8b4c4" material="metalness: 0.8; roughness: 0.3"></a-box><a-box width="0.5" height="0.1" depth="0.05" position="0 0.82 0.27" material="shader: flat; color: #ff3b3b"></a-box>
+              <a-cylinder radius="0.02" height="0.4" position="0 1.2 0" color="#64748b"></a-cylinder><a-sphere radius="0.06" position="0 1.43 0" material="shader: flat; color: #00f0ff"></a-sphere>
+              <a-cylinder radius="0.15" height="1.0" position="-0.85 -0.1 0" color="#64748b"></a-cylinder><a-cylinder radius="0.15" height="1.0" position="0.85 -0.1 0" color="#64748b"></a-cylinder>
+              <a-cylinder radius="0.1" height="0.6" position="-0.85 -0.7 0.3" rotation="90 0 0" color="#334155"></a-cylinder><a-cylinder radius="0.1" height="0.6" position="0.85 -0.7 0.3" rotation="90 0 0" color="#334155"></a-cylinder>
+              <a-sphere radius="0.08" position="-0.85 -0.7 0.62" material="shader: flat; color: #00f0ff"></a-sphere><a-sphere radius="0.08" position="0.85 -0.7 0.62" material="shader: flat; color: #00f0ff"></a-sphere>
+              <a-box width="0.5" height="0.2" depth="0.5" position="-0.85 0.55 0" color="#a8b4c4"></a-box><a-box width="0.5" height="0.2" depth="0.5" position="0.85 0.55 0" color="#a8b4c4"></a-box>
+            </a-entity>
+          </a-entity>`
+      }),
+      demon: () => ({
+        hudY: 2.55,
+        html: `
+          <a-entity id="demon-gltf" gltf-model="#model-demon" position="0 -1.6 0" rotation="0 0 0" scale="2.35 2.35 2.35"
+                    glb-anim="idleClip: stand; attackClip: attack01; abilityClip: skill01; attackSpeed: 1.8"></a-entity>
+          <a-entity id="demon-fallback" visible="false" animation="property: position; to: 0 0.1 0; dir: alternate; dur: 1000; loop: true; easing: easeInOutSine">
+            <a-cylinder radius="0.2" height="0.9" position="-0.3 -1.15 0" color="#6b1212"></a-cylinder><a-cylinder radius="0.2" height="0.9" position="0.3 -1.15 0" color="#6b1212"></a-cylinder>
+            <a-cylinder radius="0.5" height="1.4" position="0 -0.1 0" color="#8b1a1a" material="emissive: #ff2a00; emissiveIntensity: 0.15"></a-cylinder>
+            <a-sphere radius="0.45" scale="1 1.05 1" position="0 1.0 0" color="#9b2020"></a-sphere>
+            <a-cone radius-bottom="0.13" radius-top="0" height="0.7" position="-0.32 1.55 0" rotation="0 0 15" color="#1a0505"></a-cone><a-cone radius-bottom="0.13" radius-top="0" height="0.7" position="0.32 1.55 0" rotation="0 0 -15" color="#1a0505"></a-cone>
+            ${eyes(1.05, 0.38, 0.17, 0.08, "#ffe14a")}<a-box width="0.3" height="0.06" depth="0.05" position="0 0.8 0.42" material="shader: flat; color: #ffb347"></a-box>
+            <a-box width="2.2" height="1.7" depth="0.04" position="-1.5 0.4 -0.4" rotation="0 25 35" color="#4a0d0d" material="emissive: #ff4a1f; emissiveIntensity: 0.25"></a-box><a-box width="2.2" height="1.7" depth="0.04" position="1.5 0.4 -0.4" rotation="0 -25 -35" color="#4a0d0d" material="emissive: #ff4a1f; emissiveIntensity: 0.25"></a-box>
+            <a-cylinder radius="0.15" height="1.1" position="-0.75 -0.2 0.1" rotation="0 0 -15" color="#8b1a1a"></a-cylinder><a-cylinder radius="0.15" height="1.1" position="0.75 -0.2 0.1" rotation="0 0 15" color="#8b1a1a"></a-cylinder>
+            <a-cone radius-bottom="0.1" radius-top="0" height="0.35" position="-0.95 -0.85 0.15" rotation="180 0 0" color="#1a0505"></a-cone><a-cone radius-bottom="0.1" radius-top="0" height="0.35" position="0.95 -0.85 0.15" rotation="180 0 0" color="#1a0505"></a-cone>
+            <a-cone radius-bottom="0.35" radius-top="0" height="0.8" position="0 -1.5 0" material="shader: flat; color: #ff7a1a" animation="property: scale; to: 1.2 1.5 1.2; dir: alternate; dur: 300; loop: true"></a-cone>
+          </a-entity>`
+      }),
+      angel: () => {
+        const ringEyes = (r, n) => rep(n, i => { const a = i / n * Math.PI * 2; return `<a-sphere radius="0.1" position="${(r * Math.cos(a)).toFixed(2)} ${(r * Math.sin(a)).toFixed(2)} 0" material="shader: flat; color: #ffffff"></a-sphere><a-sphere radius="0.05" position="${(r * Math.cos(a)).toFixed(2)} ${(r * Math.sin(a)).toFixed(2)} 0.07" material="shader: flat; color: #38bdf8"></a-sphere>`; });
+        const gold = "color: #ffd86b; metalness: 0.9; roughness: 0.2; emissive: #ffb300; emissiveIntensity: 0.35";
+        return {
+          hudY: 3.1,
+          html: `
+            <a-entity id="angel-gltf" gltf-model="#model-angel" position="0 0.35 0" rotation="0 -90 0" scale="0.5 0.5 0.5"
+                      glb-anim="idleClip: Armature.001"></a-entity>
+            <a-entity id="angel-fallback" visible="false" position="0 0.5 0">
+              <a-entity animation="property: rotation; to: 360 0 0; dur: 18000; loop: true; easing: linear"><a-torus radius="1.9" radius-tubular="0.09" material="${gold}"></a-torus>${ringEyes(1.9, 10)}</a-entity>
+              <a-entity animation="property: rotation; to: 0 360 0; dur: 14000; loop: true; easing: linear"><a-torus radius="1.5" radius-tubular="0.08" material="${gold}"></a-torus>${ringEyes(1.5, 8)}</a-entity>
+              <a-entity animation="property: rotation; to: 0 0 360; dur: 10000; loop: true; easing: linear"><a-torus radius="1.1" radius-tubular="0.07" material="${gold}"></a-torus>${ringEyes(1.1, 6)}</a-entity>
+              <a-sphere radius="0.38" material="shader: flat; color: #ffffff"></a-sphere><a-sphere radius="0.19" position="0 0 0.3" material="shader: flat; color: #38bdf8"></a-sphere><a-sphere radius="0.08" position="0 0 0.46" material="shader: flat; color: #0a0614"></a-sphere>
+            </a-entity>`
+        };
+      }
+    };
+
+    /* ===================== UI (CANVAS HOLOGRAM) ===================== */
+    const $ = id => document.getElementById(id);
+    function playAnim(el, name, value) { el.removeAttribute(name); el.setAttribute(name, value); }
+    const FONT = px => `bold ${px}px 'Segoe UI', Arial, sans-serif`;
+
+    const ui = {
+      hovered: null, accent: "#b794f6", header: "", log: "", invReturn: "CHOICE", _sig: "",
+      panel: { title: "", body: "", size: 28, status: false, buttons: [] },
+
+      show(title, body, buttons, opts = {}) {
+        this.panel = { title, body, size: opts.size || 32, status: !!opts.status, buttons };
+      },
+      setHover(id) {
+        if (id && id !== this.hovered && sfx.ctx) sfx.playTone(1300, 'sine', 0.04, 0.05);
+        this.hovered = id; this.renderAll();
+      },
+      roundRect(ctx, x, y, w, h, r, fill, stroke, lw = 3) {
+        ctx.beginPath(); if (ctx.roundRect) ctx.roundRect(x, y, w, h, r); else ctx.rect(x, y, w, h);
+        if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+        if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke(); }
+      },
+      wrapLines(ctx, text, maxW) {
+        const out = [];
+        String(text || "").split("\n").forEach(par => {
+          if (!par.trim()) { out.push(""); return; }
+          let line = "";
+          par.split(" ").forEach(w => {
+            const t = line ? line + " " + w : w;
+            if (ctx.measureText(t).width > maxW && line) { out.push(line); line = w; } else line = t;
+          });
+          if (line) out.push(line);
+        });
+        return out;
+      },
+      fit(ctx, text, maxW, px) { while (px > 12) { ctx.font = FONT(px); if (ctx.measureText(text).width <= maxW) break; px -= 2; } },
+      flushTexture(meshId, canvasId) {
+        const el = $(meshId), cvs = $(canvasId);
+        if (!el || !cvs) return;
+        const mesh = el.getObject3D("mesh");
+        if (!mesh || !mesh.material) { requestAnimationFrame(() => this.flushTexture(meshId, canvasId)); return; }
+        const m = mesh.material;
+        if (!m.map || m.map.image !== cvs) {
+          const tex = new THREE.CanvasTexture(cvs);
+          if (THREE.SRGBColorSpace) tex.colorSpace = THREE.SRGBColorSpace;
+          tex.minFilter = THREE.LinearFilter; tex.generateMipmaps = false;
+          m.map = tex;
+        } else m.map.needsUpdate = true;
+        if (m.color) m.color.set("#ffffff");
+        m.toneMapped = false; m.needsUpdate = true;
+      },
+
+      mainRects() {
+        const b = this.panel.buttons, n = b.length;
+        if (!n) return [];
+        const gap = 24, w = (924 - gap * (n - 1)) / n;
+        return b.map((_, i) => ({ x: 50 + i * (w + gap), y: 640, w, h: 96 }));
+      },
+
+      statusBars(ctx, y, p, W) {
+        const bar = (x, label, v, mx, bg, bd, fill) => {
+          this.roundRect(ctx, x, y, 410, 34, 8, bg, bd, 3);
+          const r = Math.max(0, Math.min(1, v / mx));
+          if (r > 0) this.roundRect(ctx, x + 3, y + 3, Math.max(10, 404 * r), 28, 6, fill, null);
+          ctx.fillStyle = "#fff"; ctx.font = FONT(22); ctx.textAlign = "center"; ctx.textBaseline = "middle";
+          ctx.fillText(`${label}: ${v} / ${mx}`, x + 205, y + 18);
+        };
+        bar(60, "HP", p.hp, p.maxHp, "#0f291e", "#166534", "#16a34a");
+        bar(554, "MP", p.mp, p.maxMp, "#0c2438", "#075985", "#0284c7");
+      },
+
+      renderMain() {
+        const cvs = $("cvs-main"), ctx = cvs.getContext("2d"), W = cvs.width, H = cvs.height, p = game.player, P = this.panel;
+        ctx.clearRect(0, 0, W, H);
+        this.roundRect(ctx, 8, 8, W - 16, H - 16, 28, "rgba(10,8,22,0.96)", this.accent, 6);
+        ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.fillStyle = this.accent; this.fit(ctx, P.title, 900, 40); ctx.fillText(P.title, W / 2, 58);
+        let y = 120;
+        if (P.status && p) {
+          this.statusBars(ctx, 100, p, W);
+          const w = game.weapon;
+          ctx.fillStyle = "#cbd5e1"; ctx.font = FONT(23);
+          ctx.fillText(`Senjata: ${w.name} [${WEAPON_TYPES[w.type].label}]  |  Potion: ${p.potions}  |  ATK +${p.atkBonus}  |  CRIT +${Math.round(p.critBonus * 100)}%`, W / 2, 162);
+          this.roundRect(ctx, 60, 184, 904, 26, 8, "#2a2208", "#a16207", 3);
+          const xr = Math.max(0, Math.min(1, p.xp / p.nextXp));
+          if (xr > 0) this.roundRect(ctx, 63, 187, Math.max(10, 898 * xr), 20, 6, "#facc15", null);
+          ctx.fillStyle = "#ffffff"; ctx.font = FONT(18); ctx.fillText(`LV ${p.level}   |   XP ${p.xp} / ${p.nextXp}` + (p.pts ? `   |   POIN STAT: ${p.pts}` : ""), W / 2, 198);
+          y = 238;
+        }
+        ctx.fillStyle = "#e5edf7"; ctx.font = FONT(P.size);
+        const lh = P.size * 1.32;
+        this.wrapLines(ctx, P.body, 900).forEach(l => { if (l) ctx.fillText(l, W / 2, y); y += l ? lh : lh * 0.55; });
+        this.mainRects().forEach((r, i) => {
+          const b = P.buttons[i], off = b.enabled === false, hot = this.hovered === "b" + i && !off;
+          ctx.globalAlpha = off ? 0.4 : 1;
+          this.roundRect(ctx, r.x, r.y, r.w, r.h, 16, b.c || "#4c1d95", hot ? "#ffffff" : this.accent, hot ? 7 : 3);
+          ctx.fillStyle = "#fff";
+          const lines = (typeof b.label === "function" ? b.label() : b.label).split("\n");
+          lines.forEach((l, k) => { this.fit(ctx, l, r.w - 24, k ? 20 : 26); ctx.fillText(l, r.x + r.w / 2, r.y + r.h / 2 + (k - (lines.length - 1) / 2) * 30); });
+          ctx.globalAlpha = 1;
+        });
+        this.flushTexture("mesh-main", "cvs-main");
+      },
+
+      LEFT_ROWS: [
+        { k: "vit", name: "VIT", unit: "Max HP", desc: "+15 HP / poin", c: "#047857", val: p => `${p.maxHp}` },
+        { k: "str", name: "STR", unit: "ATK bonus", desc: "+3 ATK / poin", c: "#b91c1c", val: p => `+${p.atkBonus}` },
+        { k: "mnd", name: "MND", unit: "Max MP", desc: "+8 MP / poin", c: "#0369a1", val: p => `${p.maxMp}` },
+        { k: "dex", name: "DEX", unit: "Crit bonus", desc: "+3% / poin", c: "#7c3aed", val: p => `+${Math.round(p.critBonus * 100)}%` }
+      ],
+
+      renderLeft() {
+        const cvs = $("cvs-left"), ctx = cvs.getContext("2d"), W = cvs.width, H = cvs.height, p = game.player;
+        ctx.clearRect(0, 0, W, H);
+        this.roundRect(ctx, 8, 8, W - 16, H - 16, 28, "rgba(10,8,22,0.96)", this.accent, 6);
+        ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.fillStyle = this.accent; ctx.font = FONT(40); ctx.fillText("STATUS", W / 2, 54);
+        ctx.fillStyle = "#fde68a"; ctx.font = FONT(34); ctx.fillText(`LEVEL ${p.level}`, W / 2, 106);
+        const bar = (y, label, v, mx, bg, bd, fill, h) => {
+          this.roundRect(ctx, 40, y, W - 80, h, 8, bg, bd, 3);
+          const r = Math.max(0, Math.min(1, v / mx));
+          if (r > 0) this.roundRect(ctx, 43, y + 3, Math.max(10, (W - 86) * r), h - 6, 6, fill, null);
+          ctx.fillStyle = "#fff"; ctx.font = FONT(20); ctx.fillText(`${label}: ${v} / ${mx}`, W / 2, y + h / 2 + 1);
+        };
+        bar(138, "XP", p.xp, p.nextXp, "#2a2208", "#a16207", "#facc15", 30);
+        bar(184, "HP", p.hp, p.maxHp, "#0f291e", "#166534", "#16a34a", 34);
+        bar(232, "MP", p.mp, p.maxMp, "#0c2438", "#075985", "#0284c7", 34);
+        ctx.fillStyle = p.pts > 0 ? "#facc15" : "#94a3b8"; ctx.font = FONT(32); ctx.fillText(`POIN STAT: ${p.pts}`, W / 2, 305);
+        this.LEFT_ROWS.forEach((r, i) => {
+          const y = 340 + i * 125, on = p.pts > 0, hot = this.hovered === "p" + i && on;
+          this.roundRect(ctx, 30, y, W - 60, 110, 16, "#150f28", r.c, 3);
+          ctx.textAlign = "left";
+          ctx.fillStyle = "#fff"; ctx.font = FONT(36); ctx.fillText(`${r.name}  ${p.stats[r.k]}`, 52, y + 32);
+          ctx.fillStyle = "#94a3b8"; ctx.font = FONT(22); ctx.fillText(r.desc, 52, y + 78);
+          ctx.textAlign = "center";
+          ctx.fillStyle = "#fde68a"; ctx.font = FONT(30); ctx.fillText(r.val(p), 395, y + 38);
+          ctx.fillStyle = "#cbd5e1"; ctx.font = FONT(18); ctx.fillText(r.unit, 395, y + 78);
+          ctx.globalAlpha = on ? 1 : 0.35;
+          this.roundRect(ctx, 500, y + 15, 100, 80, 14, r.c, hot ? "#ffffff" : "#e2e8f0", hot ? 6 : 3);
+          ctx.fillStyle = "#fff"; ctx.font = FONT(56); ctx.fillText("+", 550, y + 52);
+          ctx.globalAlpha = 1;
+        });
+        ctx.fillStyle = "#94a3b8"; ctx.font = FONT(20); ctx.fillText("Tiap naik level: +3 poin stat", W / 2, 862);
+        this.flushTexture("mesh-left", "cvs-left");
+      },
+
+      renderRight() {
+        const cvs = $("cvs-right"), ctx = cvs.getContext("2d"), W = cvs.width, H = cvs.height, p = game.player;
+        ctx.clearRect(0, 0, W, H);
+        this.roundRect(ctx, 8, 8, W - 16, H - 16, 28, "rgba(10,8,22,0.96)", this.accent, 6);
+        ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.fillStyle = this.accent; ctx.font = FONT(40); ctx.fillText("STORAGE", W / 2, 54);
+        ctx.fillStyle = "#cbd5e1"; ctx.font = FONT(24); ctx.fillText(`Potion: ${p.potions}   |   Senjata ${p.weapons.length}/${INV_MAX}`, W / 2, 102);
+        ctx.fillStyle = "#94a3b8"; ctx.font = FONT(20);
+        ctx.fillText("Klik senjata untuk memakainya.", W / 2, 136);
+        for (let i = 0; i < INV_MAX; i++) {
+          const y = 170 + i * 80, w = p.weapons[i];
+          if (!w) { this.roundRect(ctx, 25, y, W - 50, 72, 12, "rgba(255,255,255,0.03)", "#334155", 2); continue; }
+          const eq = i === p.eq, hot = this.hovered === "i" + i;
+          this.roundRect(ctx, 25, y, W - 50, 72, 12, eq ? "#14352a" : "#1a1330", hot ? "#ffffff" : (eq ? "#4ade80" : w.color), hot ? 6 : 3);
+          this.roundRect(ctx, 25, y + 8, 10, 56, 4, w.color, null);
+          ctx.textAlign = "left";
+          ctx.fillStyle = "#fff"; this.fit(ctx, w.name, 370, 26); ctx.fillText(w.name, 50, y + 24);
+          ctx.fillStyle = w.color; ctx.font = FONT(19); ctx.fillText(`${WEAPON_TYPES[w.type].label}  ·  ${RARITY[w.tier - 1]}${eq ? "  ·  DIPAKAI" : ""}`, 50, y + 53);
+          ctx.textAlign = "right";
+          ctx.fillStyle = "#fde68a"; ctx.font = FONT(26); ctx.fillText(`DMG ${w.dmg}`, W - 45, y + 24);
+          ctx.fillStyle = "#cbd5e1"; ctx.font = FONT(19); ctx.fillText(`CRIT ${Math.round(w.crit * 100)}%`, W - 45, y + 53);
+        }
+        this.flushTexture("mesh-right", "cvs-right");
+      },
+
+      renderCombat() {
+        const cvs = $("cvs-combat");
+        if (!cvs) return;
+        const ctx = cvs.getContext("2d"), W = cvs.width, H = cvs.height, p = game.player, w = game.weapon, t = WEAPON_TYPES[w.type];
+        ctx.clearRect(0, 0, W, H);
+        this.roundRect(ctx, 6, 6, W - 12, H - 12, 26, "rgba(10,8,22,0.94)", this.accent, 6);
+        ctx.textBaseline = "middle"; ctx.textAlign = "center";
+        ctx.font = FONT(28); ctx.fillStyle = this.accent; ctx.fillText(`${this.header}   |   LV ${p.level}   XP ${p.xp}/${p.nextXp}`, W / 2, 34);
+        ctx.fillStyle = "#f1f5f9";
+        this.wrapLines(ctx, this.log, W - 120).filter(l => l).slice(-4).forEach((l, i) => ctx.fillText(l, W / 2, 80 + i * 36));
+        const bar = (x, label, v, mx, bg, bd, fill) => {
+          this.roundRect(ctx, x, 232, 730, 44, 10, bg, bd, 3);
+          const r = Math.max(0, Math.min(1, v / mx));
+          if (r > 0) this.roundRect(ctx, x + 3, 235, Math.max(12, 724 * r), 38, 8, fill, null);
+          ctx.fillStyle = "#fff"; ctx.font = FONT(26); ctx.fillText(`${label}: ${v} / ${mx}`, x + 365, 255);
+        };
+        bar(50, "HP", p.hp, p.maxHp, "#0f291e", "#166534", "#16a34a");
+        bar(820, "MP", p.mp, p.maxMp, "#0c2438", "#075985", "#0284c7");
+        const defs = [
+          { k: "1", name: "SERANG", sub: w.name, bg: "#b91c1c", st: "#fca5a5" },
+          { k: "2", name: t.skill, sub: `${SKILL_COST} MP`, bg: "#6d28d9", st: "#c4b5fd" },
+          { k: "3", name: "POTION", sub: `x${p.potions}  |  +50% HP`, bg: "#047857", st: "#6ee7b7" },
+          { k: "4", name: "BERTAHAN", sub: "-65% DMG | +15 MP", bg: "#475569", st: "#cbd5e1" }
+        ];
+        defs.forEach((d, i) => {
+          const x = 50 + i * 382.5, y = 298, bw = 352.5, bh = 200, off = !game.canUse(i), hot = this.hovered === "c" + i && !off;
+          ctx.globalAlpha = off ? 0.4 : 1;
+          this.roundRect(ctx, x, y, bw, bh, 18, d.bg, hot ? "#fff" : d.st, hot ? 8 : 3);
+          this.roundRect(ctx, x + 14, y + 14, 56, 56, 12, "#0b1220", "#e2e8f0", 3);
+          ctx.fillStyle = "#fff"; ctx.font = FONT(36); ctx.fillText(d.k, x + 42, y + 43);
+          ctx.fillStyle = "#fff"; this.fit(ctx, d.name, bw - 24, 34); ctx.fillText(d.name, x + bw / 2, y + 112);
+          ctx.fillStyle = "#e2e8f0"; this.fit(ctx, d.sub, bw - 24, 24); ctx.fillText(d.sub, x + bw / 2, y + 160);
+          ctx.globalAlpha = 1;
+        });
+        this.flushTexture("mesh-combat", "cvs-combat");
+      },
+
+      renderEnemyHUD() {
+        const cvs = $("cvs-enemy"), ctx = cvs.getContext("2d"), W = cvs.width, H = cvs.height, e = game.enemy;
+        ctx.clearRect(0, 0, W, H);
+        this.roundRect(ctx, 10, 10, W - 20, H - 20, 24, "#0b0716", "#ff2a6d", 8);
+        ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.font = FONT(46); ctx.fillStyle = "#ff5e8e"; ctx.fillText(e.name || "TARGET", W / 2, 68);
+        this.roundRect(ctx, 70, 118, W - 140, 56, 12, "#220a12", "#881337", 4);
+        const r = e.maxHp > 0 ? Math.max(0, Math.min(1, e.hp / e.maxHp)) : 0;
+        if (r > 0) this.roundRect(ctx, 76, 124, Math.max(16, (W - 152) * r), 44, 10, "#ff2a6d", null);
+        ctx.font = FONT(34); ctx.fillStyle = "#fff"; ctx.fillText(`HP: ${Math.max(0, e.hp)} / ${e.maxHp}`, W / 2, 146);
+        const nextTurn = (e.turn || 0) + 1;
+        const heavy = nextTurn % 3 === 0;
+        const isAngelSkill2 = e.model === "angel" && nextTurn % 3 === 2;
+        ctx.font = FONT(30); ctx.fillStyle = (heavy || isAngelSkill2) ? "#ff4d4d" : "#ffd166";
+        let intentLabel = `INTENT: SERANGAN ~${e.atk} DMG`;
+        if (e.model === "angel") {
+          if (heavy) intentLabel = `SERANGAN KE-3: DIVINE JUDGMENT ~${Math.round(e.atk * 2.1)} DMG!`;
+          else if (isAngelSkill2) intentLabel = `SKILL 2: SERAPHIC BLADE STORM ~${Math.round(e.atk * 1.45)} DMG!`;
+          else intentLabel = `INTENT: LASER ILAHI ~${e.atk} DMG`;
+        } else if (heavy) {
+          intentLabel = `INTENT: SERANGAN BERAT ~${Math.round(e.atk * 1.8)} DMG!`;
+          if (e.model === "golem") intentLabel = `ABILITY: EARTHQUAKE STOMP ~${Math.round(e.atk * 1.9)} DMG!`;
+          else if (e.model === "robot") intentLabel = `ABILITY: PLASMA LASER ~${Math.round(e.atk * 1.9)} DMG!`;
+          else if (e.model === "demon") intentLabel = `ABILITY: HELLFIRE TRIPLE STRIKE ~${Math.round(e.atk * 2.0)} DMG!`;
+        }
+        ctx.fillText(intentLabel, W / 2, 245);
+        this.flushTexture("mesh-enemy", "cvs-enemy");
+      },
+
+      syncClickable() {
+        const s = game.state, sig = [], side = ["INTRO", "CHOICE", "RESULT"].includes(s);
+        const set = (el, on) => { if (!el) return; el.classList.toggle("clickable", on); sig.push(on ? 1 : 0); };
+        for (let i = 0; i < 4; i++) set($("hc" + i), s === "COMBAT" && game.canUse(i));
+        const main = s !== "COMBAT";
+        for (let i = 0; i < 5; i++) {
+          const b = this.panel.buttons[i], el = $("mb" + i), r = this.mainRects()[i];
+          if (el && r) {
+            el.setAttribute("width", (r.w * 2.1 / 1024).toFixed(4)); el.setAttribute("height", (r.h * 2.1 / 1024).toFixed(4));
+            el.setAttribute("position", `${((r.x + r.w / 2 - 512) * 2.1 / 1024).toFixed(4)} ${((384 - r.y - r.h / 2) * 2.1 / 1024).toFixed(4)} 0.02`);
+          }
+          set(el, main && !!b && b.enabled !== false);
+        }
+        for (let i = 0; i < 4; i++) set($("pc" + i), side && game.player.pts > 0);
+        for (let i = 0; i < INV_MAX; i++) set($("ic" + i), side && i < game.player.weapons.length);
+        const str = sig.join("");
+        if (str !== this._sig) {
+          this._sig = str;
+          document.querySelectorAll("[raycaster]").forEach(r => r.components && r.components.raycaster && r.components.raycaster.refreshObjects());
+        }
+      },
+
+      renderAll() {
+        if (!game.player) return;
+        const s = game.state;
+        if (s === "COMBAT") { this.renderCombat(); this.renderEnemyHUD(); }
+        else {
+          this.renderMain();
+          if (["INTRO", "CHOICE", "RESULT"].includes(s)) { this.renderLeft(); this.renderRight(); }
+        }
+        this.syncClickable();
+      }
+    };
+
+    /* ===================== ENGINE GAME ===================== */
+    const game = {
+      state: "INIT", stageIdx: 0, player: null, enemy: { name: "", hp: 0, maxHp: 1, atk: 0, model: "", turn: 0 }, turnLocked: false, atmos: {},
+
+      get weapon() { return this.player.weapons[this.player.eq]; },
+
+      init() {
+        this.stageIdx = 0; this.turnLocked = false;
+        sfx.playMusic(MUSIC_MAIN);
+        this.player = { level: 1, xp: 0, nextXp: 50, pts: 0, stats: { vit: 0, str: 0, mnd: 0, dex: 0 }, hp: 350, maxHp: 350, mp: 60, maxMp: 60, atkBonus: 0, critBonus: 0, potions: 3, weapons: [makeWeapon("sword", 1)], eq: 0, guarding: false };
+        this.applyWorld(WORLD_VOID);
+        $("enemy-model").innerHTML = "";
+        this.applyWeapon();
+        ui.show("DIMENSION CAMPAIGN", STORY_OPEN, [{ label: "MULAI PERJALANAN >>", fn: () => this.enterDimension(0) }], { size: 27 });
+        this.setMode("STORY");
+      },
+
+      /* ---------- Dunia & mode ---------- */
+      applyWorld(w) {
+        const scene = $("vr-scene");
+        ui.accent = w.accent;
+        scene.setAttribute("background", "color: " + w.sky);
+        scene.setAttribute("fog", `type: exponential; color: ${w.fog}; density: ${w.fogD}`);
+        $("floor").setAttribute("color", w.floor);
+        $("arena-dais").setAttribute("color", w.decor === "heaven" ? "#fffaf0" : w.floor);
+        $("arena-ring").setAttribute("material", `color: ${w.accent}; emissive: ${w.accent}; emissiveIntensity: 0.95`);
+        $("arena-ring-inner").setAttribute("material", `color: ${w.accent}; emissive: ${w.accent}; emissiveIntensity: 0.5; opacity: 0.65; transparent: true`);
+        $("player-ring").setAttribute("material", `color: ${w.accent}; emissive: ${w.accent}; emissiveIntensity: 0.55; opacity: 0.6; transparent: true`);
+        $("stage-light").setAttribute("light", `type: point; color: ${w.accent}; intensity: 2.2; distance: 30`);
+        $("amb-light").setAttribute("light", `type: ambient; color: ${w.amb}; intensity: ${w.ambI}`);
+        $("decor").innerHTML = DECOR[w.decor]();
+        if (this.atmos.stars) { this.atmos.stars.visible = w.decor === "scifi"; this.atmos.grid.visible = w.decor === "scifi"; }
+      },
+
+      setMode(m) {
+        this.state = m;
+        const combat = m === "COMBAT", side = ["INTRO", "CHOICE", "RESULT"].includes(m), main = !combat;
+        $("combat-hud").setAttribute("visible", combat);
+        $("main-panel").setAttribute("visible", main);
+        $("left-panel").setAttribute("visible", side);
+        $("right-panel").setAttribute("visible", side);
+        $("enemy-anchor").setAttribute("visible", combat);
+        const rp = $("right-panel");
+        rp.setAttribute("position", "1.95 1.5 -1.9");
+        rp.setAttribute("rotation", "0 -24 0");
+        ui.hovered = null;
+        const pop = (id, to) => playAnim($(id), "animation__in", `property: scale; from: ${to * 0.9} ${to * 0.9} ${to * 0.9}; to: ${to} ${to} ${to}; dur: 240; easing: easeOutBack`);
+        if (combat) playAnim($("combat-hud"), "animation__in", "property: scale; from: 0.7 0.7 0.7; to: 0.78 0.78 0.78; dur: 260; easing: easeOutBack");
+        if (main) pop("main-panel", 1);
+        if (side) { pop("left-panel", 1); pop("right-panel", 1); }
+        ui.renderAll();
+      },
+
+      /* ---------- Alur stage ---------- */
+      enterDimension(idx) {
+        const st = STAGES[idx];
+        sfx.portal(); this.triggerScreenFlash("#ffffff", 0.9);
+        this.applyWorld(st);
+        this.enemy = { name: st.enemy.name, hp: st.enemy.maxHp, maxHp: st.enemy.maxHp, atk: st.enemy.atk, model: st.enemy.model, turn: 0 };
+        const m = MODELS[st.enemy.model]();
+        const em = $("enemy-model");
+        em.removeAttribute("animation__fadeout");
+        em.setAttribute("position", "0 0 0");
+        em.setAttribute("scale", "1 1 1");
+        em.innerHTML = m.html;
+
+        // Jika model .glb gagal dimuat, otomatis tampilkan fallback geometri dasar
+        const gltfEl = $(`${st.enemy.model}-gltf`);
+        if (gltfEl) {
+          gltfEl.addEventListener("model-error", () => {
+            gltfEl.setAttribute("visible", "false");
+            const fb = $(`${st.enemy.model}-fallback`);
+            if (fb) fb.setAttribute("visible", "true");
+          }, { once: true });
+        }
+
+        $("enemy-hud").setAttribute("visible", "true");
+        $("enemy-hud").setAttribute("position", `0 ${m.hudY} 0`);
+        this.player.mp = this.player.maxMp; this.player.guarding = false;
+        ui.show(st.dim, st.intro, [{ label: "HADAPI MUSUH >>", fn: () => this.startCombat() }], {});
+        this.setMode("INTRO");
+      },
+
+      startCombat() {
+        const st = STAGES[this.stageIdx];
+        sfx.playMusic(st.bgm);
+        ui.header = st.dim; ui.log = `${this.enemy.name} menghadang!\nGiliran Anda, pilih aksi.`;
+        this.turnLocked = false; this.setMode("COMBAT");
+      },
+
+      allocate(k) {
+        const p = this.player;
+        if (p.pts <= 0 || !["INTRO", "CHOICE", "RESULT"].includes(this.state)) { sfx.deny(); return; }
+        p.pts--; p.stats[k]++;
+        if (k === "vit") { p.maxHp += 15; p.hp += 15; }
+        else if (k === "str") p.atkBonus += 3;
+        else if (k === "mnd") { p.maxMp += 8; p.mp += 8; }
+        else p.critBonus += 0.03;
+        sfx.pickup(); ui.renderAll();
+      },
+      gainXp(n) {
+        const p = this.player;
+        p.xp += n;
+        let txt = `+${n} XP`;
+        while (p.xp >= p.nextXp) {
+          p.xp -= p.nextXp; p.level++; p.nextXp = 50 + 30 * (p.level - 1);
+          p.pts += 3;
+          p.hp = Math.min(p.maxHp, p.hp + Math.round(p.maxHp * 0.30)); p.mp = p.maxMp;
+          txt += `\nLEVEL UP! LV ${p.level}: +3 POIN STAT (bagikan di panel STATUS kiri). HP pulih 30% & MP penuh!`;
+          sfx.pickup();
+        }
+        return txt;
+      },
+
+      handleVictory() {
+        const st = STAGES[this.stageIdx];
+        const isFinalBoss = this.stageIdx === STAGES.length - 1;
+        sfx.playMusic(isFinalBoss ? MUSIC_END : MUSIC_MAIN);
+        this.deathBurst(st.accent);
+        this.turnLocked = true;
+        $("enemy-hud").setAttribute("visible", "false");
+
+        // Fade-out musuh terlebih dahulu sebelum menampilkan panel sistem
+        this.fadeOutEnemy(() => {
+          $("enemy-model").innerHTML = "";
+          this.turnLocked = false;
+          if (isFinalBoss) {
+            ui.show("INTI KESEIMBANGAN PULIH", ENDING_TEXT, [{ label: "MAIN LAGI", fn: () => this.init() }], { size: 28 });
+            this.applyWorld(WORLD_VOID); sfx.pickup(); this.setMode("ENDING"); return;
+          }
+          const xpTxt = this.gainXp(st.enemy.xp);
+          let drop;
+          if (Math.random() < st.enemy.dropChance) {
+            const type = ["sword", "dagger", "bow"][Math.floor(Math.random() * 3)];
+            const w = makeWeapon(type, Math.min(5, this.stageIdx + 2));
+            if (this.player.weapons.length < INV_MAX) { this.player.weapons.push(w); drop = `SENJATA DIDAPAT: ${w.name} (${WEAPON_TYPES[type].label}, ${RARITY[w.tier - 1]}) masuk ke Tas.`; sfx.pickup(); }
+            else drop = `${w.name} terjatuh, tetapi Tas penuh sehingga senjata ditinggalkan.`;
+          } else drop = "Musuh tidak menjatuhkan senjata kali ini.";
+          this.showChoice(st.after + "\n\n" + xpTxt + "\n\n" + drop);
+        });
+      },
+
+      fadeOutEnemy(onDone) {
+        const em = $("enemy-model");
+        if (!em || !em.object3D) { if (onDone) onDone(); return; }
+        const mats = [];
+        em.object3D.traverse(obj => {
+          if (obj.isMesh && obj.material) {
+            if (Array.isArray(obj.material)) {
+              obj.material = obj.material.map(m => m.clone());
+              obj.material.forEach(m => {
+                m.transparent = true;
+                mats.push({ mat: m, start: m.opacity !== undefined ? m.opacity : 1 });
+              });
+            } else {
+              obj.material = obj.material.clone();
+              obj.material.transparent = true;
+              mats.push({ mat: obj.material, start: obj.material.opacity !== undefined ? obj.material.opacity : 1 });
+            }
+          }
+        });
+        playAnim(em, "animation__fadeout", "property: position; from: 0 0 0; to: 0 -0.35 -0.4; dur: 900; easing: easeInQuad");
+        const dur = 900, t0 = performance.now();
+        const step = now => {
+          const k = Math.min(1, (now - t0) / dur);
+          mats.forEach(({ mat, start }) => {
+            mat.opacity = start * (1 - k);
+            mat.needsUpdate = true;
+          });
+          if (k < 1) requestAnimationFrame(step);
+          else if (onDone) onDone();
+        };
+        requestAnimationFrame(step);
+      },
+
+      showChoice(txt) {
+        ui.show("PILIH SATU TINDAKAN", txt + "\n\nAnda hanya punya waktu untuk SATU tindakan sebelum portal menutup. Bagikan poin stat (kiri) dan atur senjata (kanan) kapan saja.", [
+          { label: "LOOTING AREA\n(item / upgrade)", fn: () => this.doLoot(), c: "#6d28d9" },
+          { label: "ISTIRAHAT\n(+75% HP, MP penuh)", fn: () => this.doRest(), c: "#047857" }
+        ], { size: 28 });
+        this.setMode("CHOICE");
+      },
+
+      showResult(txt) {
+        ui.show("HASIL TINDAKAN", txt + "\n\nAtur poin stat dan senjata di panel samping sebelum melintasi portal.", [
+          { label: "MELINTASI PORTAL >>", fn: () => { this.stageIdx++; this.enterDimension(this.stageIdx); }, c: "#6d28d9" }
+        ], { size: 30 });
+        this.setMode("RESULT");
+      },
+
+      doLoot() {
+        const p = this.player, r = Math.random();
+        let txt;
+        if (r < 0.4) { p.potions += 2; txt = "Anda menemukan peti persediaan berisi 2 HEALING POTION! (+2 Potion)"; sfx.pickup(); }
+        else if (r < 0.88) {
+          const ups = [
+            ["Heart Crystal: Max HP +30 permanen!", () => { p.maxHp += 30; p.hp += 30; }],
+            ["Whetstone Runik: ATK +7 permanen!", () => { p.atkBonus += 7; }],
+            ["Eagle Charm: Crit +10% permanen!", () => { p.critBonus += 0.10; }],
+            ["Mana Bloom: Max MP +20 permanen!", () => { p.maxMp += 20; p.mp = p.maxMp; }]
+          ];
+          const u = ups[Math.floor(Math.random() * ups.length)]; u[1](); txt = "Anda menemukan UPGRADE!\n" + u[0]; sfx.pickup();
+        } else txt = "Anda menggeledah area itu, tetapi hanya menemukan debu dan serpihan tulang. Tidak ada yang berguna.";
+        this.showResult("LOOTING\n\n" + txt);
+      },
+
+      doRest() {
+        const p = this.player, heal = Math.round(p.maxHp * 0.75);
+        p.hp = Math.min(p.maxHp, p.hp + heal); p.mp = p.maxMp; sfx.heal();
+        this.showResult(`ISTIRAHAT\n\nAnda duduk bersandar dan memulihkan napas. HP pulih +${heal} dan MP kembali penuh.`);
+      },
+
+      handleDefeat() {
+        sfx.playMusic(MUSIC_MAIN);
+        ui.show("ANDA GUGUR", "Pandangan Anda memudar. Pecahan Inti terlepas dari genggaman, dan portal di belakang Anda perlahan menutup.\n\nPerjalanan Dimension Traveler berakhir di sini, tetapi Gerbang Antar-Dimensi masih terbuka bagi yang berani mencoba lagi.", [{ label: "ULANGI PERJALANAN", fn: () => this.init() }], { size: 28 });
+        this.setMode("GAMEOVER");
+      },
+
+      /* ---------- Inventory (panel kanan) ---------- */
+      equip(i) {
+        const p = this.player;
+        if (i >= p.weapons.length || !["INTRO", "CHOICE", "RESULT"].includes(this.state)) return;
+        if (i === p.eq) { sfx.deny(); return; }
+        p.eq = i; this.applyWeapon(); sfx.pickup();
+        ui.renderAll();
+      },
+
+      /* ---------- Inventory (panel kanan) ---------- */
+      openInv() { this.setMode("INVENTORY"); },
+      closeInv() { this.setMode("COMBAT"); },
+      equip(i) {
+        const p = this.player;
+        if (i >= p.weapons.length) return;
+        if (i === p.eq) { sfx.deny(); return; }
+        p.eq = i; this.applyWeapon(); sfx.pickup();
+        if (this.state === "INVENTORY") {
+          this.closeInv(); this.turnLocked = true;
+          ui.log = `Anda berganti ke ${this.weapon.name}.\nMusuh memanfaatkan celah itu!`; ui.renderAll();
+          setTimeout(() => this.enemyTurn(), 700);
+        } else ui.renderAll();
+      },
+
+      applyWeapon() {
+        const w = this.weapon, c = w.color, tier = w.tier, hand = $("weapon-hand");
+        let html = "";
+
+        if (w.type === "sword") {
+          if (tier === 1) {
+            // Tier 1: Rusted Ironblade - pedang besi klasik dengan bilah bergerigi halus & gagang kulit
+            html = `<a-entity rotation="-52 0 0" position="0 0.05 -0.05">
+              <a-box position="0 0.27 0" width="0.048" height="0.48" depth="0.01" color="#8c857b" material="metalness: 0.45; roughness: 0.75"></a-box>
+              <a-cone position="0 0.54 0" radius-bottom="0.026" radius-top="0" height="0.07" scale="1 1 0.35" color="#8c857b" material="metalness: 0.45; roughness: 0.75"></a-cone>
+              <a-box position="0.022 0.33 0" width="0.012" height="0.04" depth="0.012" color="#2d2926"></a-box>
+              <a-box position="-0.022 0.21 0" width="0.012" height="0.03" depth="0.012" color="#2d2926"></a-box>
+              <a-box position="0 0.02 0" width="0.16" height="0.026" depth="0.032" color="#5c5346" material="metalness: 0.5; roughness: 0.6"></a-box>
+              <a-cylinder position="0 -0.06 0" radius="0.018" height="0.14" color="#4a3219"></a-cylinder>
+              <a-sphere position="0 -0.14 0" radius="0.028" color="#6e6559" material="metalness: 0.5"></a-sphere>
+            </a-entity>`;
+          } else if (tier === 2) {
+            // Tier 2: Runebound Claymore - pedang besar lebar berukir rune hijau bercahaya
+            html = `<a-entity rotation="-52 0 0" position="0 0.06 -0.05">
+              <a-box position="0 0.31 0" width="0.068" height="0.56" depth="0.012" color="#94a3b8" material="metalness: 0.75; roughness: 0.3"></a-box>
+              <a-cone position="0 0.63 0" radius-bottom="0.036" radius-top="0" height="0.09" scale="1 1 0.32" color="#94a3b8" material="metalness: 0.75; roughness: 0.3"></a-cone>
+              <a-box position="0 0.30 0" width="0.016" height="0.50" depth="0.016" material="shader: flat; color: #4ade80"></a-box>
+              <a-box position="0 0.42 0" width="0.045" height="0.016" depth="0.016" material="shader: flat; color: #4ade80"></a-box>
+              <a-box position="0 0.26 0" width="0.045" height="0.016" depth="0.016" material="shader: flat; color: #4ade80"></a-box>
+              <a-box position="0 0.02 0" width="0.24" height="0.03" depth="0.036" color="#475569" material="metalness: 0.8"></a-box>
+              <a-torus position="-0.12 0.02 0" radius="0.024" radius-tubular="0.006" color="#4ade80" material="shader: flat"></a-torus>
+              <a-torus position="0.12 0.02 0" radius="0.024" radius-tubular="0.006" color="#4ade80" material="shader: flat"></a-torus>
+              <a-cylinder position="0 -0.07 0" radius="0.02" height="0.16" color="#1e293b"></a-cylinder>
+              <a-octahedron position="0 -0.16 0" radius="0.034" material="shader: flat; color: #4ade80"></a-octahedron>
+            </a-entity>`;
+          } else if (tier === 3) {
+            // Tier 3: Photon Vanguard Edge - pedang energi sci-fi dengan bilah plasma cyan & inti melayang
+            html = `<a-entity rotation="-52 0 0" position="0 0.06 -0.05">
+              <a-box position="-0.014 0.30 0" width="0.024" height="0.56" depth="0.016" color="#0f172a" material="metalness: 0.9; roughness: 0.2"></a-box>
+              <a-box position="0.015 0.32 0" width="0.032" height="0.58" depth="0.008" material="shader: flat; color: #38bdf8; opacity: 0.9; transparent: true"></a-box>
+              <a-box position="0.012 0.32 0" width="0.01" height="0.56" depth="0.012" material="shader: flat; color: #ffffff"></a-box>
+              <a-cone position="0.004 0.65 0" radius-bottom="0.028" radius-top="0" height="0.09" scale="1 1 0.3" material="shader: flat; color: #38bdf8"></a-cone>
+              <a-box position="0 0.02 0" width="0.21" height="0.026" depth="0.042" color="#1e293b" material="metalness: 0.9"></a-box>
+              <a-box position="0 0.036 0" width="0.18" height="0.008" depth="0.046" material="shader: flat; color: #38bdf8"></a-box>
+              <a-cylinder position="0 -0.07 0" radius="0.018" height="0.16" color="#0f172a"></a-cylinder>
+              <a-torus position="0 -0.16 0" radius="0.03" radius-tubular="0.007" material="shader: flat; color: #38bdf8" animation="property: rotation; to: 0 360 0; dur: 3000; loop: true; easing: linear"></a-torus>
+            </a-entity>`;
+          } else if (tier === 4) {
+            // Tier 4: Soulreaver of Cinders - pedang besar obsidian & magma membara bertanduk
+            html = `<a-entity rotation="-52 0 0" position="0 0.06 -0.05">
+              <a-box position="0 0.32 0" width="0.074" height="0.58" depth="0.014" color="#1c1917" material="metalness: 0.85; roughness: 0.25"></a-box>
+              <a-cone position="0 0.66 0" radius-bottom="0.04" radius-top="0" height="0.11" scale="1 1 0.32" color="#1c1917" material="metalness: 0.85"></a-cone>
+              <a-box position="0 0.32 0" width="0.022" height="0.55" depth="0.018" material="shader: flat; color: #fb923c"></a-box>
+              <a-box position="0 0.32 0" width="0.008" height="0.52" depth="0.021" material="shader: flat; color: #fef08a"></a-box>
+              <a-cone position="-0.045 0.25 0" radius-bottom="0.016" radius-top="0" height="0.06" rotation="0 0 55" color="#1c1917"></a-cone>
+              <a-cone position="0.045 0.25 0" radius-bottom="0.016" radius-top="0" height="0.06" rotation="0 0 -55" color="#1c1917"></a-cone>
+              <a-cone position="-0.045 0.43 0" radius-bottom="0.016" radius-top="0" height="0.06" rotation="0 0 55" color="#1c1917"></a-cone>
+              <a-cone position="0.045 0.43 0" radius-bottom="0.016" radius-top="0" height="0.06" rotation="0 0 -55" color="#1c1917"></a-cone>
+              <a-box position="0 0.02 0" width="0.22" height="0.032" depth="0.04" color="#292524"></a-box>
+              <a-cone position="-0.12 0.06 0" radius-bottom="0.02" radius-top="0" height="0.1" rotation="0 0 32" material="shader: flat; color: #fb923c"></a-cone>
+              <a-cone position="0.12 0.06 0" radius-bottom="0.02" radius-top="0" height="0.1" rotation="0 0 -32" material="shader: flat; color: #fb923c"></a-cone>
+              <a-cylinder position="0 -0.07 0" radius="0.02" height="0.16" color="#451a03"></a-cylinder>
+              <a-octahedron position="0 -0.17 0" radius="0.038" material="shader: flat; color: #ff4500" animation="property: scale; to: 1.25 1.25 1.25; dir: alternate; dur: 500; loop: true"></a-octahedron>
+            </a-entity>`;
+          } else {
+            // Tier 5: Seraphic Excalibur - pedang legendaris emas-putih bersayap dengan halo suci
+            html = `<a-entity rotation="-52 0 0" position="0 0.06 -0.05">
+              <a-box position="0 0.34 0" width="0.068" height="0.62" depth="0.013" color="#fffbeb" material="metalness: 0.9; roughness: 0.15; emissive: #fde047; emissiveIntensity: 0.25"></a-box>
+              <a-cone position="0 0.70 0" radius-bottom="0.036" radius-top="0" height="0.11" scale="1 1 0.3" color="#fffbeb" material="metalness: 0.9; roughness: 0.15"></a-cone>
+              <a-box position="0 0.34 0" width="0.022" height="0.58" depth="0.017" material="shader: flat; color: #fde047"></a-box>
+              <a-box position="0 0.34 0" width="0.008" height="0.56" depth="0.02" material="shader: flat; color: #ffffff"></a-box>
+              <a-box position="-0.11 0.04 0" width="0.15" height="0.028" depth="0.03" rotation="0 0 22" color="#f59e0b" material="metalness: 0.9; roughness: 0.2"></a-box>
+              <a-box position="0.11 0.04 0" width="0.15" height="0.028" depth="0.03" rotation="0 0 -22" color="#f59e0b" material="metalness: 0.9; roughness: 0.2"></a-box>
+              <a-octahedron position="0 0.03 0" radius="0.034" material="shader: flat; color: #38bdf8"></a-octahedron>
+              <a-torus position="0 0.03 0" radius="0.095" radius-tubular="0.006" material="shader: flat; color: #fde047" animation="property: rotation; to: 0 0 360; dur: 6000; loop: true; easing: linear"></a-torus>
+              <a-cylinder position="0 -0.07 0" radius="0.019" height="0.16" color="#fef3c7" material="metalness: 0.7"></a-cylinder>
+              <a-octahedron position="0 -0.17 0" radius="0.038" material="shader: flat; color: #fde047"></a-octahedron>
+            </a-entity>`;
+          }
+        } else if (w.type === "dagger") {
+          if (tier === 1) {
+            // Tier 1: Chipped Goblin Shiv - belati gerigi kasar ala goblin
+            html = `<a-entity rotation="-55 0 0" position="0 0.03 -0.05">
+              <a-box position="0 0.14 0" width="0.042" height="0.23" depth="0.008" color="#78716c" material="metalness: 0.5; roughness: 0.7"></a-box>
+              <a-cone position="0 0.28 0" radius-bottom="0.023" radius-top="0" height="0.06" scale="1 1 0.3" color="#78716c"></a-cone>
+              <a-cone position="0.024 0.17 0" radius-bottom="0.01" radius-top="0" height="0.025" rotation="0 0 -75" color="#78716c"></a-cone>
+              <a-cone position="0.024 0.11 0" radius-bottom="0.01" radius-top="0" height="0.025" rotation="0 0 -75" color="#78716c"></a-cone>
+              <a-box position="0 0.01 0" width="0.11" height="0.024" depth="0.028" color="#44403c"></a-box>
+              <a-cylinder position="0 -0.05 0" radius="0.017" height="0.1" color="#5c3a21"></a-cylinder>
+            </a-entity>`;
+          } else if (tier === 2) {
+            // Tier 2: Shadowfang Dirk - belati pembunuh beracun dengan pelindung taring kembar
+            html = `<a-entity rotation="-55 0 0" position="0 0.03 -0.05">
+              <a-box position="0 0.16 0" width="0.036" height="0.27" depth="0.009" color="#1e293b" material="metalness: 0.85; roughness: 0.2"></a-box>
+              <a-cone position="0 0.33 0" radius-bottom="0.02" radius-top="0" height="0.07" scale="1 1 0.3" material="shader: flat; color: #4ade80"></a-cone>
+              <a-box position="0 0.16 0" width="0.01" height="0.26" depth="0.012" material="shader: flat; color: #4ade80"></a-box>
+              <a-cone position="-0.045 0.04 0" radius-bottom="0.012" radius-top="0" height="0.07" rotation="0 0 28" color="#334155"></a-cone>
+              <a-cone position="0.045 0.04 0" radius-bottom="0.012" radius-top="0" height="0.07" rotation="0 0 -28" color="#334155"></a-cone>
+              <a-cylinder position="0 -0.05 0" radius="0.016" height="0.11" color="#0f172a"></a-cylinder>
+              <a-sphere position="0 -0.11 0" radius="0.022" material="shader: flat; color: #4ade80"></a-sphere>
+            </a-entity>`;
+          } else if (tier === 3) {
+            // Tier 3: Quantum Whisper - belati energi bercabang kembar dengan inti plasma cyan
+            html = `<a-entity rotation="-55 0 0" position="0 0.03 -0.05">
+              <a-box position="-0.014 0.17 0" width="0.012" height="0.29" depth="0.008" color="#0f172a" material="metalness: 0.9"></a-box>
+              <a-box position="0.014 0.17 0" width="0.012" height="0.29" depth="0.008" color="#0f172a" material="metalness: 0.9"></a-box>
+              <a-box position="0 0.18 0" width="0.014" height="0.31" depth="0.006" material="shader: flat; color: #38bdf8"></a-box>
+              <a-cone position="0 0.36 0" radius-bottom="0.022" radius-top="0" height="0.07" scale="1 1 0.3" material="shader: flat; color: #ffffff"></a-cone>
+              <a-torus position="0 0.02 0" radius="0.042" radius-tubular="0.006" material="shader: flat; color: #38bdf8"></a-torus>
+              <a-cylinder position="0 -0.05 0" radius="0.016" height="0.11" color="#1e293b"></a-cylinder>
+            </a-entity>`;
+          } else if (tier === 4) {
+            // Tier 4: Hellfire Stiletto - stiletto tajam berinti lava neraka
+            html = `<a-entity rotation="-55 0 0" position="0 0.03 -0.05">
+              <a-cone position="0 0.18 0" radius-bottom="0.028" radius-top="0" height="0.34" scale="1 1 0.32" color="#1c1917" material="metalness: 0.85"></a-cone>
+              <a-cone position="0 0.18 0" radius-bottom="0.014" radius-top="0" height="0.31" scale="1 1 0.4" material="shader: flat; color: #fb923c"></a-cone>
+              <a-box position="0 0.01 0" width="0.13" height="0.022" depth="0.026" color="#292524"></a-box>
+              <a-cone position="-0.065 0.04 0" radius-bottom="0.012" radius-top="0" height="0.06" rotation="0 0 35" material="shader: flat; color: #fb923c"></a-cone>
+              <a-cone position="0.065 0.04 0" radius-bottom="0.012" radius-top="0" height="0.06" rotation="0 0 -35" material="shader: flat; color: #fb923c"></a-cone>
+              <a-cylinder position="0 -0.05 0" radius="0.016" height="0.11" color="#451a03"></a-cylinder>
+              <a-octahedron position="0 -0.115 0" radius="0.024" material="shader: flat; color: #ff4500"></a-octahedron>
+            </a-entity>`;
+          } else {
+            // Tier 5: Dawnbreaker Kris - keris suci berkelok emas-putih dengan cincin cahaya
+            html = `<a-entity rotation="-55 0 0" position="0 0.03 -0.05">
+              <a-box position="-0.008 0.08 0" width="0.03" height="0.09" depth="0.009" rotation="0 0 -14" color="#fffbeb" material="metalness: 0.9; roughness: 0.15"></a-box>
+              <a-box position="0.008 0.16 0" width="0.028" height="0.09" depth="0.009" rotation="0 0 14" color="#fffbeb" material="metalness: 0.9; roughness: 0.15"></a-box>
+              <a-box position="-0.006 0.24 0" width="0.024" height="0.09" depth="0.009" rotation="0 0 -14" color="#fffbeb" material="metalness: 0.9; roughness: 0.15"></a-box>
+              <a-cone position="0 0.32 0" radius-bottom="0.016" radius-top="0" height="0.07" scale="1 1 0.3" material="shader: flat; color: #fde047"></a-cone>
+              <a-box position="0 0.18 0" width="0.008" height="0.28" depth="0.013" material="shader: flat; color: #fde047"></a-box>
+              <a-torus position="0 0.02 0" radius="0.048" radius-tubular="0.006" material="shader: flat; color: #fde047"></a-torus>
+              <a-box position="0 0.02 0" width="0.13" height="0.02" depth="0.024" color="#f59e0b" material="metalness: 0.9"></a-box>
+              <a-cylinder position="0 -0.05 0" radius="0.016" height="0.11" color="#fef3c7"></a-cylinder>
+              <a-octahedron position="0 -0.115 0" radius="0.025" material="shader: flat; color: #fde047"></a-octahedron>
+            </a-entity>`;
+          }
+        } else {
+          if (tier === 1) {
+            // Tier 1: Hunter's Shortbow - busur kayu pemburu sederhana
+            html = `<a-entity rotation="0 -90 0" position="0 0.1 -0.1">
+              <a-torus radius="0.24" radius-tubular="0.014" arc="180" rotation="0 0 90" color="#7a4b22" material="roughness: 0.8"></a-torus>
+              <a-cylinder radius="0.018" height="0.09" position="-0.24 0 0" color="#3f230d"></a-cylinder>
+              <a-cylinder radius="0.003" height="0.48" color="#e5e7eb"></a-cylinder>
+              <a-sphere radius="0.018" position="0 0.24 0" color="#a8a29e"></a-sphere>
+              <a-sphere radius="0.018" position="0 -0.24 0" color="#a8a29e"></a-sphere>
+            </a-entity>`;
+          } else if (tier === 2) {
+            // Tier 2: Stonewarden Longbow - busur panjang berornamen rune batu & kristal hijau
+            html = `<a-entity rotation="0 -90 0" position="0 0.1 -0.1">
+              <a-torus radius="0.27" radius-tubular="0.016" arc="180" rotation="0 0 90" color="#475569" material="metalness: 0.6; roughness: 0.4"></a-torus>
+              <a-box position="-0.27 0 0" width="0.036" height="0.12" depth="0.036" color="#334155"></a-box>
+              <a-octahedron position="-0.295 0 0" radius="0.024" material="shader: flat; color: #4ade80"></a-octahedron>
+              <a-cylinder radius="0.0035" height="0.54" material="shader: flat; color: #86efac"></a-cylinder>
+              <a-octahedron position="0 0.27 0" radius="0.026" material="shader: flat; color: #4ade80"></a-octahedron>
+              <a-octahedron position="0 -0.27 0" radius="0.026" material="shader: flat; color: #4ade80"></a-octahedron>
+            </a-entity>`;
+          } else if (tier === 3) {
+            // Tier 3: Ion Recurve Bow - busur mekanis sci-fi dengan tali laser cyan & anak panah energi
+            html = `<a-entity rotation="0 -90 0" position="0 0.1 -0.1">
+              <a-torus radius="0.27" radius-tubular="0.015" arc="180" rotation="0 0 90" color="#0f172a" material="metalness: 0.9; roughness: 0.2"></a-torus>
+              <a-torus radius="0.255" radius-tubular="0.005" arc="160" rotation="0 0 100" material="shader: flat; color: #38bdf8"></a-torus>
+              <a-box position="-0.27 0 0" width="0.045" height="0.14" depth="0.04" color="#1e293b" material="metalness: 0.9"></a-box>
+              <a-torus position="-0.31 0 0" radius="0.03" radius-tubular="0.005" rotation="0 90 0" material="shader: flat; color: #38bdf8"></a-torus>
+              <a-cylinder radius="0.004" height="0.54" material="shader: flat; color: #38bdf8"></a-cylinder>
+              <a-cylinder position="-0.15 0 0" rotation="0 0 90" radius="0.005" height="0.34" material="shader: flat; color: #38bdf8"></a-cylinder>
+              <a-cone position="-0.34 0 0" rotation="0 0 90" radius-bottom="0.018" radius-top="0" height="0.05" material="shader: flat; color: #ffffff"></a-cone>
+              <a-sphere radius="0.024" position="0 0.27 0" material="shader: flat; color: #38bdf8"></a-sphere>
+              <a-sphere radius="0.024" position="0 -0.27 0" material="shader: flat; color: #38bdf8"></a-sphere>
+            </a-entity>`;
+          } else if (tier === 4) {
+            // Tier 4: Demonbone Warbow - busur tanduk iblis dengan tali api & ujung berduri
+            html = `<a-entity rotation="0 -90 0" position="0 0.1 -0.1">
+              <a-torus radius="0.28" radius-tubular="0.018" arc="180" rotation="0 0 90" color="#292524" material="metalness: 0.7; roughness: 0.35"></a-torus>
+              <a-torus radius="0.265" radius-tubular="0.006" arc="165" rotation="0 0 97" material="shader: flat; color: #fb923c"></a-torus>
+              <a-cone position="-0.30 0.05 0" radius-bottom="0.018" radius-top="0" height="0.09" rotation="0 0 65" color="#1c1917"></a-cone>
+              <a-cone position="-0.30 -0.05 0" radius-bottom="0.018" radius-top="0" height="0.09" rotation="0 0 115" color="#1c1917"></a-cone>
+              <a-cylinder radius="0.004" height="0.56" material="shader: flat; color: #fb923c"></a-cylinder>
+              <a-cone position="0.03 0.30 0" radius-bottom="0.022" radius-top="0" height="0.09" rotation="0 0 -25" material="shader: flat; color: #ff4500"></a-cone>
+              <a-cone position="0.03 -0.30 0" radius-bottom="0.022" radius-top="0" height="0.09" rotation="0 0 -155" material="shader: flat; color: #ff4500"></a-cone>
+            </a-entity>`;
+          } else {
+            // Tier 5: Celestial Starbow - busur suci emas-putih bersayap dengan lingkaran cahaya bintang
+            html = `<a-entity rotation="0 -90 0" position="0 0.1 -0.1">
+              <a-torus radius="0.28" radius-tubular="0.017" arc="180" rotation="0 0 90" color="#fef3c7" material="metalness: 0.9; roughness: 0.15; emissive: #fde047; emissiveIntensity: 0.3"></a-torus>
+              <a-box position="-0.29 0.06 0" width="0.09" height="0.022" depth="0.02" rotation="0 0 32" color="#f59e0b" material="metalness: 0.9"></a-box>
+              <a-box position="-0.29 -0.06 0" width="0.09" height="0.022" depth="0.02" rotation="0 0 -32" color="#f59e0b" material="metalness: 0.9"></a-box>
+              <a-torus position="-0.28 0 0" radius="0.055" radius-tubular="0.005" rotation="0 90 0" material="shader: flat; color: #fde047" animation="property: rotation; to: 360 90 0; dur: 5000; loop: true; easing: linear"></a-torus>
+              <a-cylinder radius="0.0045" height="0.56" material="shader: flat; color: #ffffff"></a-cylinder>
+              <a-cylinder position="-0.15 0 0" rotation="0 0 90" radius="0.005" height="0.36" material="shader: flat; color: #fde047"></a-cylinder>
+              <a-octahedron position="-0.35 0 0" radius="0.022" material="shader: flat; color: #ffffff"></a-octahedron>
+              <a-octahedron position="0 0.28 0" radius="0.028" material="shader: flat; color: #fde047"></a-octahedron>
+              <a-octahedron position="0 -0.28 0" radius="0.028" material="shader: flat; color: #fde047"></a-octahedron>
+            </a-entity>`;
+          }
+        }
+        $("weapon-mesh").innerHTML = html;
+        hand.setAttribute("rotation", "2 -4 0"); hand.setAttribute("position", "0.42 -0.30 -0.6");
+      },
+
+      /* ---------- Combat ---------- */
+      canUse(i) {
+        const p = this.player;
+        if (!p || this.state !== "COMBAT" || this.turnLocked || i < 0 || i > 3) return false;
+        if (i === 1) return p.mp >= SKILL_COST;
+        if (i === 2) return p.potions > 0;
+        return true;
+      },
+      act(i) {
+        if (!this.canUse(i)) { sfx.deny(); return; }
+        [() => this.attack(false), () => this.attack(true), () => this.usePotion(), () => this.guard()][i]();
+      },
+
+      attack(skill) {
+        const p = this.player, w = this.weapon, t = WEAPON_TYPES[w.type], ranged = w.type === "bow";
+        this.turnLocked = true; p.guarding = false;
+        if (skill) p.mp -= SKILL_COST; else p.mp = Math.min(p.maxMp, p.mp + 8);
+        const hits = skill ? t.hits : 1, mult = skill ? t.skillMult : 1;
+        this.swingWeapon(w.type);
+        let total = 0, crits = 0;
+        for (let h = 0; h < hits; h++) {
+          const crit = Math.random() < w.crit + p.critBonus;
+          const d = Math.max(1, Math.round((w.dmg + p.atkBonus + Math.floor(Math.random() * 6) - 2) * mult * (crit ? 1.85 : 1)));
+          total += d; if (crit) crits++;
+          const t0 = h * 150;
+          setTimeout(() => {
+            if (ranged) { this.arrowFX(w.color); sfx.arrow(); }
+            else {
+              sfx.slash();
+              if (w.type === "sword") { const a = h % 2 ? -38 : 38; this.slashFX(w.color, a, skill ? 3.2 : 2.4, skill ? 0.16 : 0.1); if (skill) setTimeout(() => this.slashFX(w.color, -a, 3.2, 0.16), 70); }
+              else this.slashFX(w.color, [55, -35, 15][h % 3] + R(-10, 10), 1.6, 0.07);
+            }
+          }, t0);
+          setTimeout(() => { this.enemy.hp = Math.max(0, this.enemy.hp - d); this.hitEnemy(d, crit, w.color); ui.renderAll(); }, t0 + (ranged ? 250 : 100));
+        }
+        ui.log = `${skill ? t.skill : "Anda " + t.verb}! ${w.name} memberi ${total} DMG${crits ? ` (CRITICAL x${crits})` : ""}.${skill ? "" : "\n+8 MP."}`;
+        ui.renderAll();
+        setTimeout(() => { if (this.enemy.hp <= 0) this.handleVictory(); else this.enemyTurn(); }, (ranged ? 250 : 100) + (hits - 1) * 150 + 750);
+      },
+
+      usePotion() {
+        const p = this.player;
+        if (p.hp >= p.maxHp) { ui.log = "HP Anda sudah penuh. Potion tidak dipakai."; sfx.deny(); ui.renderAll(); return; }
+        const heal = Math.round(p.maxHp * 0.5);
+        p.potions--; p.hp = Math.min(p.maxHp, p.hp + heal); p.guarding = false; this.turnLocked = true;
+        sfx.heal(); this.floatText(`+${heal} HP`, "#4ade80", 6);
+        ui.log = `Anda meminum Healing Potion dan pulih ${heal} HP.`; ui.renderAll();
+        setTimeout(() => this.enemyTurn(), 700);
+      },
+
+      guard() {
+        const p = this.player;
+        p.guarding = true; p.mp = Math.min(p.maxMp, p.mp + 15); this.turnLocked = true; sfx.heal();
+        ui.log = "Anda mengangkat pertahanan! Serangan berikutnya diredam 65%.\n+15 MP."; ui.renderAll();
+        setTimeout(() => this.enemyTurn(), 600);
+      },
+
+      enemyTurn() {
+        const e = this.enemy, p = this.player;
+        e.turn++;
+        const heavy = e.turn % 3 === 0;
+        const isGolemStomp = heavy && e.model === "golem";
+        const isRobotLaser = heavy && e.model === "robot";
+        const isDemonCombo = heavy && e.model === "demon";
+        const isAngelNormal = e.model === "angel" && e.turn % 3 === 1;
+        const isAngelSwords = e.model === "angel" && e.turn % 3 === 2;
+        const isAngelSkyLaser = e.model === "angel" && e.turn % 3 === 0;
+        const mult = isAngelSkyLaser ? 2.1 : (isDemonCombo ? 2.0 : ((isGolemStomp || isRobotLaser) ? 1.9 : (isAngelSwords ? 1.45 : (heavy ? 1.8 : 1))));
+        let dmg = Math.round((e.atk + Math.floor(Math.random() * 5) - 2) * mult), note = "";
+        if (p.guarding) { dmg = Math.round(dmg * 0.35); note = " (diredam 65%)"; p.guarding = false; }
+
+        const gltfEl = $(`${e.model}-gltf`);
+        const animComp = gltfEl && gltfEl.components["glb-anim"];
+        let hasAnim = false;
+
+        if (isAngelNormal) {
+          // Serangan 1 Angel: Laser Ilahi
+          playAnim($("enemy-model"), "animation__lunge", "property: position; from: 0 0 0; to: 0 0.22 -0.2; dir: alternate; dur: 280; loop: 2");
+          setTimeout(() => {
+            sfx.divine();
+            this.divineLaserFX();
+            this.triggerScreenFlash("#ffd86b", 0.42);
+            p.hp = Math.max(0, p.hp - dmg);
+            ui.log += `\n${e.name} menembakkan LASER ILAHI! Anda menerima ${dmg} DMG${note}.`;
+            if (p.hp <= 0) { ui.renderAll(); setTimeout(() => this.handleDefeat(), 800); return; }
+            this.turnLocked = false; ui.renderAll();
+          }, 260);
+          return;
+        } else if (isAngelSwords) {
+          // Skill 2 Angel: Memunculkan kumpulan pedang di sekitarnya dan menembakkannya ke pemain
+          playAnim($("enemy-model"), "animation__lunge", "property: position; from: 0 0 0; to: 0 0.35 0; dir: alternate; dur: 520; loop: 2");
+          sfx.divine();
+          this.angelSwordsFX(6, () => {
+            sfx.slash();
+            this.triggerScreenFlash("#ffe699", 0.5);
+            p.hp = Math.max(0, p.hp - dmg);
+            ui.log += `\n${e.name} melepaskan SERAPHIC BLADE STORM! Hujan pedang suci menghujani Anda (-${dmg} DMG${note}).`;
+            if (p.hp <= 0) { ui.renderAll(); setTimeout(() => this.handleDefeat(), 800); return; }
+            this.turnLocked = false; ui.renderAll();
+          });
+          return;
+        } else if (isAngelSkyLaser) {
+          // Serangan ke-3 Angel: Laser Ilahi Raksasa menyambar dari atas
+          playAnim($("enemy-model"), "animation__lunge", "property: position; from: 0 0 0; to: 0 0.5 0; dir: alternate; dur: 450; loop: 2");
+          setTimeout(() => {
+            sfx.divine();
+            sfx.stomp();
+            this.divineSkyLaserFX();
+            this.triggerScreenFlash("#ffffff", 0.78);
+            p.hp = Math.max(0, p.hp - dmg);
+            ui.log += `\n${e.name} memanggil DIVINE JUDGMENT! Laser ilahi raksasa menyambar dari langit (-${dmg} DMG${note})!`;
+            if (p.hp <= 0) { ui.renderAll(); setTimeout(() => this.handleDefeat(), 800); return; }
+            this.turnLocked = false; ui.renderAll();
+          }, 380);
+          return;
+        } else if (isGolemStomp) {
+          // Ability Golem: menginjak tanah (Attack3)
+          hasAnim = !!(animComp && animComp.playAbility());
+          playAnim($("enemy-model"), "animation__lunge", "property: position; from: 0 0 0; to: 0 0.18 0.5; dir: alternate; dur: 360; loop: 2");
+        } else if (isRobotLaser) {
+          // Ability Robot: serangan laser (b1HitFront3) dari jarak jauh
+          hasAnim = !!(animComp && animComp.playAbility());
+          playAnim($("enemy-model"), "animation__lunge", "property: position; from: 0 0 0; to: 0 0 -0.25; dir: alternate; dur: 300; loop: 2");
+        } else if (isDemonCombo) {
+          // Ability Demon: kombo 3 pukulan beruntun (skill01)
+          hasAnim = !!(animComp && animComp.playAbility());
+          playAnim($("enemy-model"), "animation__lunge", `property: position; from: 0 0 0; to: 0 0 ${hasAnim ? 3.2 : 1.8}; dur: 260; easing: easeOutQuad`);
+
+          const hitDelays = [240, 560, 880];
+          const hitParts = [Math.floor(dmg / 3), Math.floor(dmg / 3), dmg - Math.floor(dmg / 3) * 2];
+          hitDelays.forEach((delay, idx) => {
+            setTimeout(() => {
+              sfx.hit();
+              this.demonPunchFX(idx);
+              this.triggerScreenFlash(idx === 2 ? "#ff2a00" : "#ff5a1a", idx === 2 ? 0.65 : 0.35);
+              p.hp = Math.max(0, p.hp - hitParts[idx]);
+              if (idx < 2) {
+                ui.log += `\n[Pukulan ${idx + 1}/3] ${e.name} menghantam (-${hitParts[idx]} HP)!`;
+                ui.renderAll();
+              } else {
+                playAnim($("enemy-model"), "animation__lunge", "property: position; to: 0 0 0; dur: 300; easing: easeOutQuad");
+                ui.log += `\n[Pukulan 3/3] ${e.name} menutup kombo HELLFIRE TRIPLE STRIKE! Total ${dmg} DMG${note}.`;
+                if (p.hp <= 0) { ui.renderAll(); setTimeout(() => this.handleDefeat(), 800); return; }
+                this.turnLocked = false; ui.renderAll();
+              }
+            }, delay);
+          });
+          return;
+        } else {
+          // Serangan normal (Attack1 untuk Golem, c1PunchRight untuk Robot, attack01 untuk Demon, Forehand untuk Goblin)
+          hasAnim = !!(animComp && animComp.playAttack());
+          playAnim($("enemy-model"), "animation__lunge", `property: position; from: 0 0 0; to: 0 0 ${hasAnim ? 3.2 : 1.5}; dir: alternate; dur: ${hasAnim ? 210 : 170}; loop: 2`);
+        }
+
+        const impactDelay = isGolemStomp ? (hasAnim ? 420 : 220) : (isRobotLaser ? (hasAnim ? 340 : 200) : (hasAnim ? 170 : 0));
+
+        setTimeout(() => {
+          if (isGolemStomp) {
+            sfx.stomp();
+            this.stompFX();
+            this.triggerScreenFlash("#ffb347", 0.6);
+          } else if (isRobotLaser) {
+            sfx.laser();
+            this.laserFX();
+            this.triggerScreenFlash("#00f0ff", 0.6);
+          } else {
+            sfx.hit();
+            this.triggerScreenFlash(heavy ? "#ff0000" : "#ff0033", heavy ? 0.55 : 0.35);
+          }
+
+          p.hp = Math.max(0, p.hp - dmg);
+          const atkText = isGolemStomp
+            ? "menginjak tanah dengan EARTHQUAKE STOMP!"
+            : (isRobotLaser
+              ? "menembakkan PLASMA LASER!"
+              : (heavy ? "melepas SERANGAN BERAT!" : "menyerang!"));
+          ui.log += `\n${e.name} ${atkText} Anda menerima ${dmg} DMG${note}.`;
+          if (p.hp <= 0) { ui.renderAll(); setTimeout(() => this.handleDefeat(), 800); return; }
+          this.turnLocked = false; ui.renderAll();
+        }, impactDelay);
+      },
+
+      /* ---------- Efek visual ---------- */
+      divineLaserFX() {
+        // Serangan 1 Angel: Laser Ilahi emas-putih dari Angel menuju pemain
+        const beam = document.createElement("a-cylinder");
+        beam.setAttribute("position", "0 1.8 -3.4");
+        beam.setAttribute("rotation", "90 0 0");
+        beam.setAttribute("radius", "0.16");
+        beam.setAttribute("height", "6.2");
+        beam.setAttribute("material", "shader: flat; color: #ffd86b; opacity: 0.95; transparent: true");
+        beam.setAttribute("animation__pulse", "property: radius; from: 0.24; to: 0.01; dur: 450; easing: easeInQuad");
+        beam.setAttribute("animation__fade", "property: material.opacity; from: 0.95; to: 0; dur: 450");
+        $("fx-layer").appendChild(beam);
+        setTimeout(() => beam.remove(), 480);
+
+        const core = document.createElement("a-cylinder");
+        core.setAttribute("position", "0 1.8 -3.4");
+        core.setAttribute("rotation", "90 0 0");
+        core.setAttribute("radius", "0.07");
+        core.setAttribute("height", "6.2");
+        core.setAttribute("material", "shader: flat; color: #ffffff; opacity: 1; transparent: true");
+        core.setAttribute("animation__fade", "property: material.opacity; from: 1; to: 0; dur: 380");
+        $("fx-layer").appendChild(core);
+        setTimeout(() => core.remove(), 400);
+
+        for (let i = 0; i < 12; i++) {
+          const sp = document.createElement("a-sphere");
+          sp.setAttribute("radius", "0.05");
+          sp.setAttribute("position", `${R(-0.4, 0.4).toFixed(2)} ${1.4 + R(-0.3, 0.4)} -1.1`);
+          sp.setAttribute("material", `shader: flat; color: ${i % 2 ? "#ffd86b" : "#ffffff"}`);
+          sp.setAttribute("animation__m", `property: position; to: ${R(-1.1, 1.1).toFixed(2)} ${1.4 + R(-0.8, 0.9)} ${-0.8 + R(-0.5, 0.3)}; dur: 420; easing: easeOutQuad`);
+          sp.setAttribute("animation__s", "property: scale; to: 0 0 0; dur: 420");
+          $("fx-layer").appendChild(sp);
+          setTimeout(() => sp.remove(), 450);
+        }
+      },
+      angelSwordsFX(count, onImpact) {
+        // Skill 2 Angel: Memunculkan lingkaran pedang cahaya di sekitarnya lalu menembakkannya ke pemain
+        for (let i = 0; i < count; i++) {
+          const ang = (i / count) * Math.PI * 2;
+          const sx = (Math.cos(ang) * 2.6).toFixed(2);
+          const sy = (2.45 + Math.sin(ang) * 1.25).toFixed(2);
+          const sz = (-5.55 + Math.sin(ang) * 0.2).toFixed(2);
+
+          const sword = document.createElement("a-entity");
+          sword.setAttribute("position", `${sx} ${sy} ${sz}`);
+          sword.setAttribute("rotation", "-90 0 0");
+          sword.setAttribute("scale", "0.01 0.01 0.01");
+          sword.innerHTML = `
+            <a-box position="0 0.35 0" width="0.06" height="0.7" depth="0.015" material="shader: flat; color: #ffffff"></a-box>
+            <a-box position="0 0.35 0" width="0.09" height="0.72" depth="0.01" material="shader: flat; color: #ffd86b; opacity: 0.8; transparent: true"></a-box>
+            <a-cone position="0 0.78 0" radius-bottom="0.045" radius-top="0" height="0.16" material="shader: flat; color: #ffffff"></a-cone>
+            <a-box position="0 -0.02 0" width="0.22" height="0.03" depth="0.03" material="shader: flat; color: #ffb300"></a-box>
+            <a-cylinder position="0 -0.12 0" radius="0.02" height="0.18" material="shader: flat; color: #ffd86b"></a-cylinder>
+          `;
+          // Muncul melayang di sekitar Angel dengan radius lebih lebar agar tidak tertutup tubuh boss
+          sword.setAttribute("animation__spawn", "property: scale; from: 0.01 0.01 0.01; to: 1.3 1.3 1.3; dur: 240; easing: easeOutBack");
+          // Meluncur beruntun ke arah pemain
+          const launchDelay = 360 + i * 95;
+          const tx = ((i - (count - 1) / 2) * 0.14).toFixed(2);
+          const ty = (1.45 + (i % 2 ? 0.12 : -0.08)).toFixed(2);
+          sword.setAttribute("animation__shoot", `property: position; to: ${tx} ${ty} -0.7; delay: ${launchDelay}; dur: 230; easing: easeInQuad`);
+          $("fx-layer").appendChild(sword);
+
+          setTimeout(() => {
+            sfx.arrow();
+          }, launchDelay);
+
+          setTimeout(() => {
+            sword.remove();
+            this.sparks("#ffd86b", 4);
+            if (i === count - 1 && onImpact) onImpact();
+          }, launchDelay + 235);
+        }
+      },
+      divineSkyLaserFX() {
+        // Serangan ke-3 Angel: Laser Ilahi Raksasa menyambar vertikal dari atas langit ke posisi pemain
+        const pillar = document.createElement("a-cylinder");
+        pillar.setAttribute("position", "0 6.5 -0.85");
+        pillar.setAttribute("radius", "0.85");
+        pillar.setAttribute("height", "14");
+        pillar.setAttribute("material", "shader: flat; color: #ffd86b; opacity: 0.92; transparent: true");
+        pillar.setAttribute("animation__grow", "property: radius; from: 0.15; to: 1.15; dur: 220; easing: easeOutQuad");
+        pillar.setAttribute("animation__shrink", "property: radius; from: 1.15; to: 0.01; delay: 320; dur: 450; easing: easeInQuad");
+        pillar.setAttribute("animation__fade", "property: material.opacity; from: 0.95; to: 0; delay: 260; dur: 500");
+        $("fx-layer").appendChild(pillar);
+        setTimeout(() => pillar.remove(), 800);
+
+        const core = document.createElement("a-cylinder");
+        core.setAttribute("position", "0 6.5 -0.85");
+        core.setAttribute("radius", "0.42");
+        core.setAttribute("height", "14");
+        core.setAttribute("material", "shader: flat; color: #ffffff; opacity: 1; transparent: true");
+        core.setAttribute("animation__shrink", "property: radius; from: 0.55; to: 0.01; delay: 280; dur: 420; easing: easeInQuad");
+        $("fx-layer").appendChild(core);
+        setTimeout(() => core.remove(), 750);
+
+        // Cincin gelombang cahaya di lantai tempat laser menyambar
+        const ring = document.createElement("a-ring");
+        ring.setAttribute("position", "0 0.06 -0.85");
+        ring.setAttribute("rotation", "-90 0 0");
+        ring.setAttribute("radius-inner", "0.3");
+        ring.setAttribute("radius-outer", "0.75");
+        ring.setAttribute("material", "shader: flat; color: #ffd86b; opacity: 0.95; transparent: true");
+        ring.setAttribute("animation__expand", "property: scale; from: 0.4 0.4 1; to: 6.5 6.5 1; dur: 650; easing: easeOutQuad");
+        ring.setAttribute("animation__fade", "property: material.opacity; from: 0.95; to: 0; dur: 650");
+        $("fx-layer").appendChild(ring);
+        setTimeout(() => ring.remove(), 700);
+
+        const rig = $("player-rig");
+        playAnim(rig, "animation__quake", "property: position; from: 0 0.16 0; to: 0 0 0; dur: 420; easing: easeOutElastic");
+      },
+      demonPunchFX(idx) {
+        const angles = [32, -32, 0];
+        const slash = document.createElement("a-entity");
+        slash.setAttribute("geometry", `primitive: box; width: ${idx === 2 ? 1.8 : 1.3}; height: ${idx === 2 ? 0.16 : 0.1}; depth: 0.02`);
+        slash.setAttribute("material", `shader: flat; color: ${idx === 2 ? "#ff2a00" : "#ff7a1a"}`);
+        slash.setAttribute("position", `${(idx === 0 ? -0.25 : idx === 1 ? 0.25 : 0)} ${1.55 + (idx === 2 ? 0.1 : 0)} -1.15`);
+        slash.setAttribute("rotation", `0 0 ${angles[idx]}`);
+        slash.setAttribute("animation__s", "property: scale; from: 0.2 1 1; to: 1.2 0.01 1; dur: 300; easing: easeOutQuad");
+        $("fx-layer").appendChild(slash);
+        setTimeout(() => slash.remove(), 320);
+
+        const rig = $("player-rig");
+        playAnim(rig, "animation__quake", `property: position; from: ${(idx % 2 ? 0.08 : -0.08)} 0.05 0; to: 0 0 0; dur: 220; easing: easeOutQuad`);
+      },
+      laserFX() {
+        // Sinar Plasma Laser dari Robot menuju pemain
+        const beam = document.createElement("a-cylinder");
+        beam.setAttribute("position", "0 1.65 -3.4");
+        beam.setAttribute("rotation", "90 0 0");
+        beam.setAttribute("radius", "0.14");
+        beam.setAttribute("height", "6.2");
+        beam.setAttribute("material", "shader: flat; color: #00f0ff; opacity: 0.95; transparent: true");
+        beam.setAttribute("animation__pulse", "property: radius; from: 0.22; to: 0.01; dur: 450; easing: easeInQuad");
+        beam.setAttribute("animation__fade", "property: material.opacity; from: 0.95; to: 0; dur: 450");
+        $("fx-layer").appendChild(beam);
+        setTimeout(() => beam.remove(), 480);
+
+        // Inti sinar putih di tengah laser
+        const core = document.createElement("a-cylinder");
+        core.setAttribute("position", "0 1.65 -3.4");
+        core.setAttribute("rotation", "90 0 0");
+        core.setAttribute("radius", "0.06");
+        core.setAttribute("height", "6.2");
+        core.setAttribute("material", "shader: flat; color: #ffffff; opacity: 1; transparent: true");
+        core.setAttribute("animation__fade", "property: material.opacity; from: 1; to: 0; dur: 380");
+        $("fx-layer").appendChild(core);
+        setTimeout(() => core.remove(), 400);
+
+        // Percikan energi cyan di dekat pemain
+        for (let i = 0; i < 12; i++) {
+          const sp = document.createElement("a-sphere");
+          sp.setAttribute("radius", "0.045");
+          sp.setAttribute("position", `${R(-0.4, 0.4).toFixed(2)} ${1.4 + R(-0.3, 0.4)} -1.1`);
+          sp.setAttribute("material", `shader: flat; color: ${i % 2 ? "#00f0ff" : "#ff2a6d"}`);
+          sp.setAttribute("animation__m", `property: position; to: ${R(-1.1, 1.1).toFixed(2)} ${1.4 + R(-0.8, 0.9)} ${-0.8 + R(-0.5, 0.3)}; dur: 420; easing: easeOutQuad`);
+          sp.setAttribute("animation__s", "property: scale; to: 0 0 0; dur: 420");
+          $("fx-layer").appendChild(sp);
+          setTimeout(() => sp.remove(), 450);
+        }
+      },
+      stompFX() {
+        // Gelombang kejut (shockwave) menyebar di tanah dari kaki Golem
+        const ring = document.createElement("a-ring");
+        ring.setAttribute("position", "0 0.06 -6.2");
+        ring.setAttribute("rotation", "-90 0 0");
+        ring.setAttribute("radius-inner", "0.4");
+        ring.setAttribute("radius-outer", "0.9");
+        ring.setAttribute("material", "shader: flat; color: #ffb347; opacity: 0.95; transparent: true");
+        ring.setAttribute("animation__expand", "property: scale; from: 0.5 0.5 1; to: 9.5 9.5 1; dur: 650; easing: easeOutQuad");
+        ring.setAttribute("animation__fade", "property: material.opacity; from: 0.95; to: 0; dur: 650; easing: easeInQuad");
+        $("fx-layer").appendChild(ring);
+        setTimeout(() => ring.remove(), 700);
+
+        // Serpihan batu yang terlempar ke udara akibat injakan
+        for (let i = 0; i < 14; i++) {
+          const rock = document.createElement("a-box");
+          const sz = (0.14 + Math.random() * 0.18).toFixed(2);
+          const sx = R(-1.4, 1.4).toFixed(2), sz0 = (-6.2 + R(-1.0, 1.0)).toFixed(2);
+          rock.setAttribute("width", sz); rock.setAttribute("height", sz); rock.setAttribute("depth", sz);
+          rock.setAttribute("color", i % 2 ? "#7b8494" : "#ffb347");
+          rock.setAttribute("position", `${sx} 0.2 ${sz0}`);
+          rock.setAttribute("animation__up", `property: position; to: ${(+sx + R(-1.5, 1.5)).toFixed(2)} ${R(1.2, 2.6).toFixed(2)} ${(+sz0 + R(-1.5, 1.5)).toFixed(2)}; dur: 550; easing: easeOutQuad`);
+          rock.setAttribute("animation__rot", "property: rotation; to: 240 180 120; dur: 550");
+          rock.setAttribute("animation__s", "property: scale; to: 0 0 0; delay: 300; dur: 250");
+          $("fx-layer").appendChild(rock);
+          setTimeout(() => rock.remove(), 600);
+        }
+
+        // Efek getaran gempa pada rig pemain
+        const rig = $("player-rig");
+        playAnim(rig, "animation__quake", "property: position; from: 0 0.14 0; to: 0 0 0; dur: 380; easing: easeOutElastic");
+      },
+      swingWeapon(type) {
+        const h = $("weapon-hand");
+        if (type === "sword") playAnim(h, "animation__sw", "property: rotation; from: -70 15 -45; to: 2 -4 0; dur: 260; easing: easeOutBack");
+        else if (type === "dagger") playAnim(h, "animation__sw", "property: position; from: 0.42 -0.30 -1.0; to: 0.42 -0.30 -0.6; dur: 170; easing: easeOutQuad");
+        else playAnim(h, "animation__sw", "property: position; from: 0.42 -0.30 -0.42; to: 0.42 -0.30 -0.6; dur: 200; easing: easeOutQuad");
+      },
+      slashFX(color, angle, len, thick) {
+        const s = document.createElement("a-entity");
+        s.setAttribute("geometry", `primitive: box; width: ${len}; height: ${thick}; depth: 0.02`);
+        s.setAttribute("material", `shader: flat; color: ${color}`);
+        s.setAttribute("position", `${(Math.random() - 0.5) * 0.4} ${1.6 + (Math.random() - 0.5) * 0.4} -4.9`);
+        s.setAttribute("rotation", `0 0 ${angle}`); s.setAttribute("scale", "0.1 1 1");
+        s.setAttribute("animation__grow", "property: scale; to: 1 1 1; dur: 110; easing: easeOutQuad");
+        s.setAttribute("animation__fade", "property: scale; from: 1 1 1; to: 1.05 0.01 1; delay: 170; dur: 380; easing: easeInQuad");
+        $("fx-layer").appendChild(s); setTimeout(() => s.remove(), 650);
+      },
+      arrowFX(color) {
+        const tier = this.weapon ? this.weapon.tier : 1;
+        const isEnergy = tier >= 3;
+        const a = document.createElement("a-entity");
+        a.setAttribute("rotation", "-90 0 0"); a.setAttribute("position", "0.35 1.3 -0.9");
+        a.innerHTML = isEnergy
+          ? `<a-cylinder radius="0.016" height="0.82" material="shader: flat; color: ${color}"></a-cylinder>
+             <a-cylinder radius="0.007" height="0.84" material="shader: flat; color: #ffffff"></a-cylinder>
+             <a-cone radius-bottom="0.048" radius-top="0" height="0.16" position="0 0.46 0" material="shader: flat; color: #ffffff"></a-cone>
+             <a-torus position="0 -0.25 0" radius="0.055" radius-tubular="0.007" rotation="90 0 0" material="shader: flat; color: ${color}"></a-torus>`
+          : `<a-cylinder radius="0.013" height="0.74" color="#c8a36a"></a-cylinder>
+             <a-cone radius-bottom="0.042" radius-top="0" height="0.15" position="0 0.43 0" material="shader: flat; color: ${color}"></a-cone>
+             <a-box position="0 -0.31 0" width="0.11" height="0.13" depth="0.005" material="shader: flat; color: ${color}"></a-box>`;
+        a.setAttribute("animation__fly", "property: position; to: 0 1.6 -5.0; dur: 240; easing: linear");
+        $("fx-layer").appendChild(a);
+        setTimeout(() => { a.remove(); this.sparks(color, isEnergy ? 12 : 8); }, 255);
+      },
+      sparks(color, n) {
+        for (let i = 0; i < n; i++) {
+          const s = document.createElement("a-sphere");
+          s.setAttribute("radius", "0.05"); s.setAttribute("position", "0 1.6 -5.0"); s.setAttribute("material", `shader: flat; color: ${color}`);
+          s.setAttribute("animation__m", `property: position; to: ${R(-1.2, 1.2)} ${1.6 + R(-1, 1.2)} ${-5.0 + R(-0.4, 0.4)}; dur: 400; easing: easeOutQuad`);
+          s.setAttribute("animation__s", "property: scale; to: 0 0 0; dur: 400");
+          $("fx-layer").appendChild(s); setTimeout(() => s.remove(), 430);
+        }
+      },
+      floatText(text, color = "#ffffff", size = 6) {
+        const t = document.createElement("a-text"), x = ((Math.random() - 0.5) * 1.2).toFixed(2);
+        t.setAttribute("value", text); t.setAttribute("align", "center"); t.setAttribute("color", color); t.setAttribute("width", size);
+        t.setAttribute("position", `${x} 2.1 -4.9`);
+        t.setAttribute("animation__up", `property: position; to: ${x} 3.2 -4.9; dur: 900; easing: easeOutQuad`);
+        t.setAttribute("animation__fade", "property: text.opacity; from: 1; to: 0; delay: 400; dur: 500");
+        $("fx-layer").appendChild(t); setTimeout(() => t.remove(), 1000);
+      },
+      hitEnemy(dmg, crit, color) {
+        this.floatText(crit ? `${dmg}!` : `${dmg}`, crit ? "#ffd166" : "#ffffff", crit ? 9 : 6);
+        this.sparks(color, crit ? 10 : 5);
+        playAnim($("enemy-model"), "animation__hit", "property: scale; from: 1.15 1.15 1.15; to: 1 1 1; dur: 300; easing: easeOutElastic");
+        playAnim($("stage-light"), "animation__flash", "property: light.intensity; from: 6; to: 2.2; dur: 300");
+      },
+      deathBurst(color) {
+        for (let i = 0; i < 16; i++) {
+          const s = document.createElement("a-sphere");
+          s.setAttribute("radius", (0.06 + Math.random() * 0.08).toFixed(2)); s.setAttribute("position", "0 1.6 -6.5"); s.setAttribute("material", `shader: flat; color: ${color}`);
+          s.setAttribute("animation__m", `property: position; to: ${R(-2.5, 2.5)} ${1.4 + R(0, 3)} ${-6.5 + R(-1.5, 1.5)}; dur: 700; easing: easeOutQuad`);
+          s.setAttribute("animation__s", "property: scale; to: 0 0 0; dur: 700; easing: easeInQuad");
+          $("fx-layer").appendChild(s); setTimeout(() => s.remove(), 750);
+        }
+        this.floatText("ENEMY DEFEATED", color, 7);
+      },
+      triggerScreenFlash(color = "#ff0033", strength = 0.35) {
+        const f = $("screen-flash");
+        f.setAttribute("color", color); f.setAttribute("opacity", strength);
+        playAnim(f, "animation", `property: opacity; from: ${strength}; to: 0; dur: ${strength > 0.6 ? 900 : 320}; easing: easeOutQuad`);
+      }
+    };
+
+    /* ===================== HITBOX & START ===================== */
+    function mkHit(parent, id, x, y, w, h, hoverId, fn) {
+      const p = document.createElement("a-plane");
+      p.id = id; p.setAttribute("position", `${x} ${y} 0.02`); p.setAttribute("width", w); p.setAttribute("height", h);
+      p.setAttribute("material", "opacity: 0; transparent: true");
+      p.addEventListener("mouseenter", () => ui.setHover(hoverId));
+      p.addEventListener("mouseleave", () => ui.setHover(null));
+      p.addEventListener("click", fn);
+      parent.appendChild(p);
+    }
+
+    window.addEventListener("load", () => {
+      const scene = $("vr-scene"), hint = $("desktop-hint");
+      scene.addEventListener("enter-vr", () => { hint.style.display = "none"; });
+      scene.addEventListener("exit-vr", () => { hint.style.display = ""; });
+      window.addEventListener("pointerdown", () => sfx.resumeMusic(), { once: true });
+
+      const buildHitboxes = () => {
+        [-0.7172, -0.2391, 0.2391, 0.7172].forEach((x, i) => mkHit($("combat-hud"), "hc" + i, x, -0.1725, 0.4406, 0.25, "c" + i, () => game.act(i)));
+        for (let i = 0; i < 5; i++) mkHit($("main-panel"), "mb" + i, 0, -0.5, 0.5, 0.17, "b" + i, () => {
+          const b = ui.panel.buttons[i]; if (b && b.enabled !== false) b.fn();
+        });
+        const sp = 1.15 / 640;
+        for (let i = 0; i < 4; i++) mkHit($("left-panel"), "pc" + i, ((550 - 320) * sp).toFixed(4), ((445 - (340 + i * 125 + 55)) * sp).toFixed(4), (100 * sp).toFixed(4), (90 * sp).toFixed(4), "p" + i, () => game.allocate(["vit", "str", "mnd", "dex"][i]));
+        for (let i = 0; i < INV_MAX; i++) mkHit($("right-panel"), "ic" + i, 0, ((445 - (170 + i * 80 + 36)) * sp).toFixed(4), ((640 - 50) * sp).toFixed(4), (72 * sp).toFixed(4), "i" + i, () => game.equip(i));
+      };
+
+      window.addEventListener("keydown", ev => {
+        sfx.resumeMusic();
+        const k = ev.key.toLowerCase();
+        if (k === "m") { sfx.toggleMute(); return; }
+        const st = game.state;
+        if (st === "COMBAT") {
+          if (k >= "1" && k <= "4") game.act(+k - 1);
+        } else if (st === "CHOICE" || st === "RESULT") {
+          if (k === "enter" && st === "RESULT") ui.panel.buttons[0].fn();
+        } else if (k === "enter" && ui.panel.buttons[0]) ui.panel.buttons[0].fn();
+      });
+
+      const buildAtmosphere = () => {
+        const n = 500, pos = new Float32Array(n * 3);
+        for (let i = 0; i < n; i++) {
+          const r = 45 + Math.random() * 40, th = Math.random() * Math.PI * 2, ph = Math.random() * Math.PI * 0.5;
+          pos[i * 3] = r * Math.sin(ph) * Math.cos(th); pos[i * 3 + 1] = r * Math.cos(ph) + 2; pos[i * 3 + 2] = r * Math.sin(ph) * Math.sin(th);
+        }
+        const geo = new THREE.BufferGeometry(); geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+        const stars = new THREE.Points(geo, new THREE.PointsMaterial({ color: 0x9fdcff, size: 0.25, fog: false }));
+        const grid = new THREE.GridHelper(60, 60, 0x00f0ff, 0x0b2a4a);
+        grid.position.y = 0.004; grid.material.transparent = true; grid.material.opacity = 0.35;
+        stars.visible = grid.visible = false;
+        scene.object3D.add(stars); scene.object3D.add(grid);
+        game.atmos = { stars, grid };
+      };
+
+      const start = () => requestAnimationFrame(() => { buildAtmosphere(); buildHitboxes(); game.init(); requestAnimationFrame(() => ui.renderAll()); });
+      if (scene.hasLoaded) start(); else scene.addEventListener("loaded", start, { once: true });
+    });
+  </script>
+</body>
+</html>
